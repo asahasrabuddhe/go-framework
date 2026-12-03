@@ -125,12 +125,23 @@ func (h Handler) Within(timeout time.Duration, cause error) Handler {
 
 		detached := *r.state
 		run := &Request{Request: r.Request.WithContext(ctx), state: &detached}
-		answered := make(chan *Response, 1)
-		go func() { answered <- h.Respond(run) }()
+		answered := make(chan func() *Response, 1)
+		go func() {
+			// Respond lets http.ErrAbortHandler through so the server cuts
+			// the connection, which only the request's goroutine can do.
+			defer func() {
+				if value := recover(); value != nil {
+					answered <- func() *Response { panic(value) }
+				}
+			}()
+			res := h.Respond(run)
+			answered <- func() *Response { return res }
+		}()
 
 		var res *Response
 		select {
-		case res = <-answered:
+		case answer := <-answered:
+			res = answer()
 		case <-ctx.Done():
 			if stopped := context.Cause(ctx); stopped == cause || stopped == ErrShutdown {
 				return Fail(&Error{Status: http.StatusServiceUnavailable, Err: stopped})
@@ -139,7 +150,8 @@ func (h Handler) Within(timeout time.Duration, cause error) Handler {
 			// The visitor left, so wait for the handler's answer up to the
 			// timeout.
 			select {
-			case res = <-answered:
+			case answer := <-answered:
+				res = answer()
 			case <-timedOut:
 				return Fail(&Error{Status: http.StatusServiceUnavailable, Err: cause})
 			}

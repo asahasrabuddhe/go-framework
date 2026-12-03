@@ -534,6 +534,37 @@ func TestBackgroundErrorWhileWithinFinishesDoesNotRace(t *testing.T) {
 	}
 }
 
+func TestAnAbortedHandlerUnderARouteTimeoutCutsTheConnection(t *testing.T) {
+	router := routing.New()
+	router.Get("/abort", func(r *web.Request) *web.Response {
+		panic(http.ErrAbortHandler)
+	})
+	router.Get("/ok", func(r *web.Request) *web.Response {
+		return web.Text("ok")
+	})
+	handler, err := router.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := kernel(handler)
+	server := httptest.NewServer(k)
+	defer server.Close()
+
+	if res, err := http.Get(server.URL + "/abort"); err == nil {
+		res.Body.Close()
+		t.Fatalf("GET /abort answered %d, want the connection cut", res.StatusCode)
+	}
+
+	res, err := http.Get(server.URL + "/ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("GET /ok answered %d after the abort, want 200", res.StatusCode)
+	}
+}
+
 func TestAnHTTPErrorsCauseIsLoggedAndNotShown(t *testing.T) {
 	k, logs := kernel(func(r *web.Request) *web.Response {
 		if r.URL.Path == "/missing" {
