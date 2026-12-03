@@ -2,6 +2,7 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/url"
 	"os"
@@ -851,19 +852,20 @@ func testTimePrecision(t *testing.T, conn *db.DB, want time.Time) {
 		table.ID()
 		table.Timestamp("at")
 		table.DateTime("local")
+		table.Timestamp("valued")
 	})
 
 	written := time.Date(2026, 11, 10, 12, 0, 0, 999_999_999, time.UTC).Add(-876_543_210)
-	if err := db.Table("dbtest_moments").Insert(ctx, db.Values{"at": written, "local": &written}); err != nil {
+	if err := db.Table("dbtest_moments").Insert(ctx, db.Values{"at": written, "local": &written, "valued": sql.Null[time.Time]{V: written, Valid: true}}); err != nil {
 		t.Fatal(err)
 	}
-	type momentRow struct{ At, Local time.Time }
-	got, err := db.Table("dbtest_moments").Select("at", "local").First[momentRow](ctx)
+	type momentRow struct{ At, Local, Valued time.Time }
+	got, err := db.Table("dbtest_moments").Select("at", "local", "valued").First[momentRow](ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.At.Equal(want) || !got.Local.Equal(want) {
-		t.Errorf("wrote %v and read %v and %v, want %v", written, got.At, got.Local, want)
+	if !got.At.Equal(want) || !got.Local.Equal(want) || !got.Valued.Equal(want) {
+		t.Errorf("wrote %v and read %v, %v, and %v, want %v", written, got.At, got.Local, got.Valued, want)
 	}
 	if found, err := db.Table("dbtest_moments").Where("at", "<=", written).Exists(ctx); err != nil || !found {
 		t.Errorf("the row isn't at or before the time it was written at (%v)", err)

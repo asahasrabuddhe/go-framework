@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"iter"
@@ -1269,6 +1270,42 @@ func TestTimesInAnyLocationRoundTrip(t *testing.T) {
 			within, err := draft.WhereBetween("published_at", local.Add(-time.Minute), local.Add(time.Minute)).Exists(t.Context())
 			if err != nil || !within {
 				t.Errorf("a %T isn't between a minute before and after it (%v)", value, err)
+			}
+		}
+	})
+}
+
+// valuedTime is a driver.Valuer that yields a time, as pgtype.Timestamptz
+// does.
+type valuedTime struct{ at time.Time }
+
+func (v valuedTime) Value() (driver.Value, error) {
+	return v.at, nil
+}
+
+func TestTimesFromValuersCompareWithPlainTimes(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		at := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+		posts := db.Table("dbtest_posts").On(conn)
+		draft := posts.Where("title", "=", "Draft")
+
+		for _, value := range []any{sql.Null[time.Time]{V: at, Valid: true}, valuedTime{at}, &valuedTime{at}} {
+			if _, err := draft.Update(ctx, db.Values{"published_at": value}); err != nil {
+				t.Fatal(err)
+			}
+			titles, err := posts.Where("published_at", "=", at).Pluck[string](ctx, "title")
+			if err != nil || !cmp.Equal(titles, []string{"Draft"}) {
+				t.Errorf("a %T matched %v (%v), want [Draft]", value, titles, err)
+			}
+		}
+
+		for _, value := range []any{sql.Null[time.Time]{}, (*valuedTime)(nil)} {
+			if _, err := draft.Update(ctx, db.Values{"published_at": value}); err != nil {
+				t.Fatal(err)
+			}
+			if null, err := draft.WhereNull("published_at").Exists(ctx); err != nil || !null {
+				t.Errorf("a NULL %T didn't write NULL (%v)", value, err)
 			}
 		}
 	})

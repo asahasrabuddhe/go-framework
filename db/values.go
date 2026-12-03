@@ -45,9 +45,10 @@ func (d *DB) bound(ctx context.Context, args []any) ([]any, error) {
 }
 
 // bind returns the value the database receives for arg: a clock's time, a
-// time as bindTime writes it, a [crypt.Encrypted]'s ciphertext, and a
-// [textual] value's text. A nil pointer to an encrypted or textual value is
-// NULL. Every other value is database/sql's to convert.
+// time as bindTime writes it, including a time that a [driver.Valuer] such
+// as [sql.Null] yields, a [crypt.Encrypted]'s ciphertext, and a [textual]
+// value's text. A nil pointer to an encrypted or textual value is NULL.
+// Every other value is database/sql's to convert.
 func (d *DB) bind(ctx context.Context, arg any) (any, error) {
 	switch v := arg.(type) {
 	case nil:
@@ -61,11 +62,6 @@ func (d *DB) bind(ctx context.Context, arg any) (any, error) {
 			return nil, nil
 		}
 		return d.bindTime(*v), nil
-	case sql.NullTime:
-		if !v.Valid {
-			return nil, nil
-		}
-		return d.bindTime(v.Time), nil
 	case encryptedValue:
 		if rv := reflect.ValueOf(arg); rv.Kind() == reflect.Pointer && rv.IsNil() {
 			return nil, nil
@@ -74,6 +70,19 @@ func (d *DB) bind(ctx context.Context, arg any) (any, error) {
 			return nil, errNoEncrypter
 		}
 		return v.Encrypt(d.encrypter)
+	case driver.Valuer:
+		// A nil pointer, a failing Value, and any value but a time stay as
+		// they are for database/sql, which reports errors in its own words
+		// and lets drivers such as pgx encode their own types.
+		if rv := reflect.ValueOf(arg); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			return arg, nil
+		}
+		if value, err := v.Value(); err == nil {
+			if t, ok := value.(time.Time); ok {
+				return d.bindTime(t), nil
+			}
+		}
+		return arg, nil
 	}
 
 	v := reflect.ValueOf(arg)
