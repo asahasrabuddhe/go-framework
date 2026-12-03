@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Get returns the value at path in data, a map or a slice, and whether it
@@ -198,8 +199,21 @@ type Field struct {
 // encoding/json picks them: a field hides any field of the same name deeper
 // in an embedded struct, and two fields of one name at the same depth hide
 // each other. Go's selectors read the same field, so form.Page is the field
-// that input binds and rules measure.
+// that input binds and rules measure. The result is shared between callers,
+// so they must not change it.
 func Fields(t reflect.Type) []Field {
+	if cached, ok := fieldCache.Load(t); ok {
+		return cached.([]Field)
+	}
+	// Clip so that appending to the shared result copies it.
+	fields, _ := fieldCache.LoadOrStore(t, slices.Clip(fieldsOf(t)))
+
+	return fields.([]Field)
+}
+
+var fieldCache sync.Map
+
+func fieldsOf(t reflect.Type) []Field {
 	type embedded struct {
 		typ   reflect.Type
 		index []int
