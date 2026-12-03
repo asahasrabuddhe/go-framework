@@ -244,7 +244,7 @@ func WordsWith(s string, n int, end string) string {
 			continue
 		}
 		if !inWord {
-			if seen == n {
+			if seen == max(n, 0) {
 				return strings.TrimRightFunc(s[:i], unicode.IsSpace) + end
 			}
 			seen++

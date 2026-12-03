@@ -152,7 +152,7 @@ func Limit(s string, n int) string {
 }
 
 // Words truncates s to at most n whitespace-separated words and appends "..."
-// when words are removed. For example,
+// when words are removed. A negative n counts as zero. For example,
 // Words("Perfectly balanced, as all things should be.", 3) returns
 // "Perfectly balanced, as...". To use a custom suffix, call [WordsWith].
 func Words(s string, n int) string {

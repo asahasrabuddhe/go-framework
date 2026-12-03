@@ -33,6 +33,7 @@ func TestStrings(t *testing.T) {
 		{"Squish", str.Squish("  laravel    framework  "), "laravel framework"},
 		{"Words keeps white space between kept words", str.Words("  Taylor   Otwell  Laravel", 2), "  Taylor   Otwell..."},
 		{"Words of none", str.Words("Taylor", 0), "..."},
+		{"Words of a negative count", str.Words("hello world", -1), "..."},
 		{"LowerFirst", str.LowerFirst("Élan"), "élan"},
 		{"SlugWith", str.SlugWith("Hello World!", "_"), "hello_world"},
 		{"ASCII", str.ASCII("Ünïcödé Straße"), "Unicode Strasse"},
@@ -68,6 +69,7 @@ func TestStrings(t *testing.T) {
 
 		{"LimitWith", str.LimitWith("The quick brown fox", 9, " →"), "The quick →"},
 		{"WordsWith", str.WordsWith("Taylor\nOtwell", 1, " (more)"), "Taylor (more)"},
+		{"WordsWith a negative count", str.WordsWith("hello world", -1, " [more]"), " [more]"},
 		{"WordWrap", str.WordWrap("The quick brown fox", 10), "The quick\nbrown fox"},
 		{"WordWrap keeps a long word whole", str.WordWrap("A very long woooooooooooord.", 8), "A very\nlong\nwoooooooooooord."},
 		{"WordWrap keeps line breaks", str.WordWrap("Hello\nthe world", 5), "Hello\nthe\nworld"},
