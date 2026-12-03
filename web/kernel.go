@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -131,6 +132,13 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, hr *http.Request) {
 	started := time.Now()
 	hr, span := k.startSpan(hr)
 	r := k.request(hr)
+	var stoppedReading atomic.Bool
+	if r.Body != nil && r.Body != http.NoBody {
+		r.state.stopReading = func() {
+			stoppedReading.Store(true)
+			http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+		}
+	}
 	status := http.StatusInternalServerError
 	spanStatus := status
 	// Outside local development, the platform's access logs already record
@@ -188,8 +196,9 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, hr *http.Request) {
 	// through a stream or a download. The server ends the request's context
 	// when it notices, but a file sent with sendfile fails without telling
 	// it, so the writer notices too. Keep a 5xx status on the span so a
-	// server error isn't masked as a client disconnect.
-	if ctx := hr.Context(); written.left || ctx.Err() != nil && context.Cause(ctx) == context.Canceled {
+	// server error isn't masked as a client disconnect. A body read the
+	// kernel stopped ends the context too, though the visitor is still there.
+	if ctx := hr.Context(); written.left || ctx.Err() != nil && context.Cause(ctx) == context.Canceled && !stoppedReading.Load() {
 		status = statusClientClosed
 		if spanStatus < http.StatusInternalServerError {
 			spanStatus = statusClientClosed

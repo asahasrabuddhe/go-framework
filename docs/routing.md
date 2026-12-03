@@ -776,7 +776,7 @@ route.Post("/reports", reports.Store).Timeout(2 * time.Minute)
 exports := route.Prefix("/exports").Timeout(5 * time.Minute)
 ```
 
-The timeout covers the route's middleware and handler, but not sending the response, so a [streamed response](responses.md#streamed-responses) or a large download may keep going past it.
+The timeout covers the route's middleware and handler, including reading the request's body, so a visitor who sends the body too slowly gets the `503` too. It doesn't cover sending the response, so a [streamed response](responses.md#streamed-responses) or a large download may keep going past it.
 
 > [!WARNING]
 > At the deadline, Laravel answers the visitor and cancels the [request's context](context.md#when-a-request-ends), but it can't stop your handler. Pass `r` to every query and HTTP call, so their work stops too.

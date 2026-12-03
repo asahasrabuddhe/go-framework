@@ -133,7 +133,7 @@ func (h Handler) Within(timeout time.Duration, cause error) Handler {
 		case res = <-answered:
 		case <-ctx.Done():
 			if stopped := context.Cause(ctx); stopped == cause || stopped == ErrShutdown {
-				return Fail(&Error{Status: http.StatusServiceUnavailable, Err: stopped})
+				return r.state.abandon(stopped)
 			}
 
 			// The visitor left, so wait for the handler's answer up to the
@@ -141,13 +141,24 @@ func (h Handler) Within(timeout time.Duration, cause error) Handler {
 			select {
 			case res = <-answered:
 			case <-timedOut:
-				return Fail(&Error{Status: http.StatusServiceUnavailable, Err: cause})
+				return r.state.abandon(cause)
 			}
 		}
 		r.state.pipeline = detached.pipeline
 
 		return res
 	}
+}
+
+// abandon answers for a handler that ran out of time. The server holds the
+// body's lock while a read waits on the visitor, and writing the answer needs
+// that lock, so a handler still reading a slow body would hold the 503 back.
+func (st *state) abandon(err error) *Response {
+	if st.stopReading != nil {
+		st.stopReading()
+	}
+
+	return Fail(&Error{Status: http.StatusServiceUnavailable, Err: err})
 }
 
 // Stack is an ordered list of [Middleware], executed from index 0 (outermost)

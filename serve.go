@@ -75,7 +75,8 @@ func (a *App) serve(ctx context.Context, addr string, c *console.Console) error 
 	defer cutOff(nil)
 
 	// There is no read or write timeout for the whole request: uploads and
-	// streams outlast any fixed one, and each route has its own timeout.
+	// streams outlast any fixed one, and each route has its own timeout,
+	// which also ends a read of a body that arrives too slowly.
 	server := &http.Server{
 		Handler:           a,
 		ReadHeaderTimeout: 10 * time.Second,

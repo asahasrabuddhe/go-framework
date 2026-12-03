@@ -1,6 +1,7 @@
 package web_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/v2"
@@ -477,6 +478,51 @@ func TestWithinEnforcesTimeoutAfterClientDisconnects(t *testing.T) {
 	case <-done:
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("ServeHTTP did not return after the route timeout once the client disconnected")
+	}
+}
+
+func TestARouteTimeoutAnswersAVisitorStillSendingTheBody(t *testing.T) {
+	router := routing.New()
+	router.Post("/form", func(r *web.Request) *web.Response {
+		return web.Text("saved")
+	}).Timeout(20 * time.Millisecond)
+	handler, err := router.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, logs := kernel(handler)
+	served := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, hr *http.Request) {
+		k.ServeHTTP(w, hr)
+		close(served)
+	}))
+	defer server.Close()
+
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// The body stops 3 bytes into the 1000 it promises.
+	fmt.Fprint(conn, "POST /form HTTP/1.1\r\nHost: example.com\r\n"+
+		"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 1000\r\n\r\na=1")
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no answer while the body is still arriving: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status %d, want 503", res.StatusCode)
+	}
+	select {
+	case <-served:
+	case <-time.After(time.Second):
+		t.Fatal("ServeHTTP is still waiting on the body")
+	}
+	if !strings.Contains(logs.String(), `msg="POST /form 503"`) {
+		t.Errorf("the request log doesn't show a 503:\n%s", logs)
 	}
 }
 

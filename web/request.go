@@ -53,6 +53,9 @@ type state struct {
 	captured     *Captured
 	cancel       context.CancelFunc
 	cleanup      *cleanup
+	// stopReading fails a read of the body that is still waiting on the
+	// visitor. It is nil when the request has no body.
+	stopReading func()
 
 	pipeline
 }
