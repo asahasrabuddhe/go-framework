@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -583,11 +585,66 @@ func (s *s3) deleteDirectory(ctx context.Context, key string) error {
 		if err != nil {
 			return err
 		}
-		for _, object := range page.Contents {
-			if err := s.delete(ctx, object.Key); err != nil {
+		keys := make([]string, len(page.Contents))
+		for i, object := range page.Contents {
+			keys[i] = object.Key
+		}
+		if err := s.deleteKeys(ctx, keys); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// deleteKeys deletes up to 1,000 keys in one request, or one at a time
+// from a store that can't delete in batches.
+func (s *s3) deleteKeys(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	type object struct{ Key string }
+	objects := make([]object, len(keys))
+	for i, key := range keys {
+		objects[i] = object{key}
+	}
+	body, err := xml.Marshal(struct {
+		XMLName xml.Name `xml:"Delete"`
+		Quiet   bool
+		Objects []object `xml:"Object"`
+	}{Quiet: true, Objects: objects})
+	if err != nil {
+		return err
+	}
+	sum := md5.Sum(body)
+	header := http.Header{"Content-Md5": {base64.StdEncoding.EncodeToString(sum[:])}}
+
+	res, err := s.do(ctx, http.MethodPost, "", url.Values{"delete": {""}}, header, bytes.NewReader(body), int64(len(body)))
+	if answered, ok := errors.AsType[*s3Error](err); ok && answered.code == "NotImplemented" {
+		for _, key := range keys {
+			if err := s.delete(ctx, key); err != nil {
 				return err
 			}
 		}
+
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var result struct {
+		XMLName xml.Name
+		Errors  []struct{ Key, Code, Message string } `xml:"Error"`
+	}
+	if err := decodeXML(res, &result); err != nil {
+		return err
+	}
+	if result.XMLName.Local == "Error" {
+		return &s3Error{status: http.StatusOK, code: "DeleteObjects", message: "S3 couldn't delete the directory's files"}
+	}
+	if len(result.Errors) > 0 {
+		failed := result.Errors[0]
+		return fmt.Errorf("storage: deleting %s: %w", failed.Key, &s3Error{status: http.StatusOK, code: failed.Code, message: failed.Message})
 	}
 
 	return nil

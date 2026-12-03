@@ -5,13 +5,16 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -702,6 +706,19 @@ func fakeS3(t *testing.T, bucket string) config.S3Disk {
 			delete(objects, key)
 			w.WriteHeader(http.StatusNoContent)
 
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			var batch struct {
+				Objects []struct{ Key string } `xml:"Object"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&batch); err != nil {
+				http.Error(w, "<Error><Code>MalformedXML</Code></Error>", http.StatusBadRequest)
+				return
+			}
+			for _, object := range batch.Objects {
+				delete(objects, object.Key)
+			}
+			_, _ = io.WriteString(w, "<DeleteResult></DeleteResult>")
+
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
@@ -924,5 +941,106 @@ func TestS3ReadsChunkedObject(t *testing.T) {
 	must(t, err)
 	if !bytes.Equal(streamed, body) {
 		t.Errorf("ReadStream = %q, want %q", streamed, body)
+	}
+}
+
+// DeleteDirectory deletes each page of up to 1,000 files with one request,
+// not one request a file.
+func TestS3DeleteDirectoryDeletesAPageAtATime(t *testing.T) {
+	cfg := s3Config(t)
+	target, err := url.Parse(cfg.Endpoint)
+	must(t, err)
+	var mu sync.Mutex
+	requests := map[string]int{}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests[r.Method+" "+r.URL.RawQuery]++
+		mu.Unlock()
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	cfg.Endpoint = server.URL
+	disk := open(t, map[string]config.Disk{"main": cfg})
+	ctx := t.Context()
+	dir := "run-" + rand.Text()
+
+	var wg sync.WaitGroup
+	paths := make(chan string)
+	for range 16 {
+		wg.Go(func() {
+			for path := range paths {
+				if err := disk.Put(ctx, path, []byte("x")); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	for i := range 1100 {
+		paths <- dir + "/exports/" + strconv.Itoa(i) + ".csv"
+	}
+	close(paths)
+	wg.Wait()
+	mu.Lock()
+	clear(requests)
+	mu.Unlock()
+
+	must(t, disk.DeleteDirectory(ctx, dir+"/exports"))
+
+	mu.Lock()
+	batches, singles := requests["POST delete="], requests["DELETE "]
+	mu.Unlock()
+	if batches != 2 || singles != 0 {
+		t.Errorf("DeleteDirectory of 1,100 files sent %d batch deletes and %d single deletes, want 2 and 0", batches, singles)
+	}
+	if left := collect(t, disk.AllFiles(ctx, dir)); len(left) != 0 {
+		t.Errorf("DeleteDirectory left %d files", len(left))
+	}
+}
+
+func TestS3DeleteDirectoryAnswers(t *testing.T) {
+	for name, test := range map[string]struct {
+		status int
+		answer string
+		single int32
+		err    string
+	}{
+		"a store without batch deletes":    {status: http.StatusNotImplemented, answer: "<Error><Code>NotImplemented</Code></Error>", single: 2},
+		"a file S3 couldn't delete":        {status: http.StatusOK, answer: "<DeleteResult><Error><Key>exports/b.csv</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error></DeleteResult>", err: "storage: deleting exports/b.csv: storage: S3 answered 200 AccessDenied: Access Denied"},
+		"an error in place of the results": {status: http.StatusOK, answer: "<Error><Code>InternalError</Code></Error>", err: "storage: S3 answered 200 DeleteObjects: S3 couldn't delete the directory's files"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var single atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet:
+					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>exports/a.csv</Key></Contents><Contents><Key>exports/b.csv</Key></Contents></ListBucketResult>")
+				case r.Method == http.MethodPost && r.Header.Get("Content-MD5") != "":
+					w.WriteHeader(test.status)
+					_, _ = io.WriteString(w, test.answer)
+				case r.Method == http.MethodDelete:
+					single.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			t.Cleanup(server.Close)
+			disk := open(t, map[string]config.Disk{"main": config.S3Disk{
+				Bucket:      "acme",
+				Region:      "us-east-1",
+				Endpoint:    server.URL,
+				PathStyle:   true,
+				Credentials: config.AWSCredentials{AccessKeyID: "AKID", SecretAccessKey: "secret"},
+			}})
+
+			err := disk.DeleteDirectory(t.Context(), "exports")
+			if got := fmt.Sprint(err); test.err == "" && err != nil || test.err != "" && got != test.err {
+				t.Errorf("DeleteDirectory = %v, want %q", err, test.err)
+			}
+			if got := single.Load(); got != test.single {
+				t.Errorf("DeleteDirectory sent %d single deletes, want %d", got, test.single)
+			}
+		})
 	}
 }
