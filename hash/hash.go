@@ -188,16 +188,38 @@ func Check(password, hashed string) bool {
 // CheckLogin verifies password against hashed for a login attempt, where hashed
 // is empty when no account matches the submitted identifier. When hashed is not
 // a valid bcrypt hash, CheckLogin performs dummy work matching the cost of a
-// real check before returning false, so response timing does not reveal whether
-// an account exists.
+// real check before returning false. When the password does not match a hash
+// made with fewer rounds than h uses, CheckLogin makes up the difference. Either
+// way, response timing does not reveal whether an account exists.
 func (h Hasher) CheckLogin(password, hashed string) bool {
-	if !isBcrypt(hashed) {
-		_, _ = bcrypt.GenerateFromPassword([]byte(password[:min(len(password), MaxBytes)]), h.rounds())
-
-		return false
+	spent := 0
+	if isBcrypt(hashed) {
+		if Check(password, hashed) {
+			return true
+		}
+		spent, _ = bcrypt.Cost([]byte(hashed))
 	}
 
-	return Check(password, hashed)
+	h.pad(password, spent)
+
+	return false
+}
+
+var generate = bcrypt.GenerateFromPassword
+
+// pad does the bcrypt work that a check at h's rounds costs beyond a check at
+// spent rounds. Each round doubles the work, so hashing once at each of spent
+// through rounds-1 costs the same as rounds less spent.
+func (h Hasher) pad(password string, spent int) {
+	password = password[:min(len(password), MaxBytes)]
+	if spent < MinRounds {
+		_, _ = generate([]byte(password), h.rounds())
+
+		return
+	}
+	for rounds := spent; rounds < h.rounds(); rounds++ {
+		_, _ = generate([]byte(password), rounds)
+	}
 }
 
 func isBcrypt(hashed string) bool {
