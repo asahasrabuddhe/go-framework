@@ -212,7 +212,7 @@ SQS FIFO queues don't support per-message delays, so dispatch delayed jobs to a 
 <a name="large-payloads"></a>
 #### Large payloads
 
-SQS messages are limited to 1 MiB, and dispatching a larger job returns an error. To support larger payloads, set `SQS_OVERFLOW_ENABLED=true`. Oversized payloads are then stored in your [cache](cache.md) while the SQS message carries only the cache key. Set `SQS_OVERFLOW_STORE` to choose a specific store, or omit it to use your default store. Make sure you use a cache store that every process shares, such as `database` or `redis`, so all workers can read the payload.
+SQS messages are limited to 1 MiB, and dispatching a larger job returns an error. To support larger payloads, set `SQS_OVERFLOW_ENABLED=true`. Oversized payloads are then stored in your [cache](cache.md) while the SQS message carries only the cache key. A payload leaves the cache once its job finishes or fails for good, and otherwise expires after 14 days. Set `SQS_OVERFLOW_STORE` to choose a specific store, or omit it to use your default store. Make sure you use a cache store that every process shares, such as `database` or `redis`, so all workers can read the payload.
 
 <a name="laravel-cloud"></a>
 ### Laravel Cloud

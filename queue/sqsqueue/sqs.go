@@ -21,8 +21,9 @@
 // delayed job to a FIFO queue returns an error.
 //
 // SQS limits message bodies to 1 MiB. When overflow is enabled in
-// [config.SQS], larger payloads are stored in [Options.Cache] for 14 days and
-// the SQS message carries only the cache key.
+// [config.SQS], larger payloads are stored in [Options.Cache] and the SQS
+// message carries only the cache key. A payload is removed from the cache
+// once its job is deleted, and otherwise expires after 14 days.
 package sqsqueue
 
 import (
@@ -341,6 +342,8 @@ func (d *Driver) overflow(ctx context.Context, e envelope, size int) ([]byte, er
 type opened struct {
 	payload  []byte
 	attempts int
+	// cached is the payload's key in the cache, if it overflowed.
+	cached string
 
 	early *envelope
 	wait  time.Duration
@@ -351,22 +354,22 @@ func (d *Driver) open(ctx context.Context, body string, received int) (opened, e
 	if now := time.Now().Unix(); e.AvailableAt > now {
 		return opened{early: &e, wait: time.Duration(e.AvailableAt-now) * time.Second}, nil
 	}
-	payload := *e.Payload
+	payload, cached := *e.Payload, ""
 	if e.Cached {
 		if d.options.Cache == nil {
 			return opened{}, errors.New("sqsqueue: the job's payload is in the cache, and the driver has no cache")
 		}
-		cached, ok, err := d.options.Cache.Get[string](ctx, payload)
+		value, ok, err := d.options.Cache.Get[string](ctx, payload)
 		if err != nil {
 			return opened{}, err
 		}
 		if !ok {
 			d.options.Logger.WarnContext(ctx, "a queued job's payload is missing from the cache", "key", payload)
 		}
-		payload = cached
+		payload, cached = value, payload
 	}
 
-	return opened{payload: []byte(payload), attempts: max(received, 1)}, nil
+	return opened{payload: []byte(payload), attempts: max(received, 1), cached: cached}, nil
 }
 
 type receivedMessage struct {
@@ -402,7 +405,7 @@ func (d *Driver) receive(ctx context.Context, name string) (*job, error) {
 			return nil, err
 		}
 		if o.early == nil {
-			return &job{driver: d, url: url, receipt: m.ReceiptHandle, queue: name, payload: o.payload, attempts: o.attempts, received: time.Now()}, nil
+			return &job{driver: d, url: url, receipt: m.ReceiptHandle, queue: name, payload: o.payload, attempts: o.attempts, received: time.Now(), cached: o.cached}, nil
 		}
 		// The hop finishes when the worker stops, so it doesn't send a copy
 		// and keep the message.
@@ -413,6 +416,18 @@ func (d *Driver) receive(ctx context.Context, name string) (*job, error) {
 		if _, err := d.remove(hop, url, m.ReceiptHandle); err != nil {
 			return nil, err
 		}
+	}
+}
+
+// forget removes a finished job's overflowed payload from the cache. The
+// job is already gone from SQS, so a failure only leaves the payload to
+// expire.
+func (d *Driver) forget(ctx context.Context, cached string) {
+	if cached == "" {
+		return
+	}
+	if err := d.options.Cache.Forget(ctx, cached); err != nil {
+		d.options.Logger.WarnContext(ctx, "a finished job's payload couldn't be removed from the cache", "key", cached, "error", err)
 	}
 }
 
@@ -464,6 +479,7 @@ type job struct {
 	payload  []byte
 	attempts int
 	received time.Time
+	cached   string
 }
 
 func (j *job) Queue() string   { return j.queue }
@@ -475,7 +491,12 @@ func (j *job) Renew(ctx context.Context) (bool, error) {
 }
 
 func (j *job) Delete(ctx context.Context) (bool, error) {
-	return j.driver.remove(ctx, j.url, j.receipt)
+	held, err := j.driver.remove(ctx, j.url, j.receipt)
+	if held {
+		j.driver.forget(ctx, j.cached)
+	}
+
+	return held, err
 }
 
 // Release hides the message for the delay, so the job keeps its place,

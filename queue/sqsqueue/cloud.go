@@ -118,7 +118,7 @@ func (d *CloudDriver) next(ctx context.Context, name string) (*agentJob, error) 
 			return nil, err
 		}
 		if o.early == nil {
-			return &agentJob{message: *m, queue: name, payload: o.payload, attempts: o.attempts, received: time.Now()}, nil
+			return &agentJob{message: *m, queue: name, payload: o.payload, attempts: o.attempts, received: time.Now(), cached: o.cached}, nil
 		}
 		url := m.url
 		if url == "" {
@@ -247,6 +247,7 @@ func (j *cloudJob) deleteMessage(ctx context.Context) (bool, error) {
 	if err := j.driver.agent.report(ctx, j.agent.message, "processed", nil); err != nil {
 		return false, err
 	}
+	j.driver.sqs.forget(ctx, j.agent.cached)
 
 	return true, nil
 }
@@ -279,6 +280,7 @@ type agentJob struct {
 	payload  []byte
 	attempts int
 	received time.Time
+	cached   string
 }
 
 type agentMessage struct {

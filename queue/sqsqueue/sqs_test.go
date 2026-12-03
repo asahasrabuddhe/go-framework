@@ -112,6 +112,104 @@ func TestALargePayloadOverflowsIntoTheCache(t *testing.T) {
 	}
 }
 
+// overflowed sends an envelope to the queue at url whose payload is in
+// the cache under key, and reports whether key is still cached.
+func overflowed(t *testing.T, d *Driver, url, key string) (cached func() bool) {
+	t.Helper()
+	store := d.options.Cache
+	if err := store.Put(t.Context(), key, `{"job":"app.Export"}`, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(envelope{Payload: &key, Cached: true})
+	if err := d.call(t.Context(), "SendMessage", map[string]any{"QueueUrl": url, "MessageBody": string(body)}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	return func() bool {
+		t.Helper()
+		ok, err := store.Has(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+}
+
+func TestAnOverflowedPayloadStaysCachedUntilItsJobIsDeleted(t *testing.T) {
+	d := emulator(t, config.SQS{Overflow: true}, Options{Cache: cache.New(cache.NewMemoryStore(), "")})
+	name := uniqueName("exports")
+	create(t, d, name)
+	url, _ := d.url(t.Context(), name)
+	cached := overflowed(t, d, url, overflowPrefix+name)
+
+	job, err := d.Reserve(t.Context(), []string{name})
+	if err != nil || job == nil {
+		t.Fatalf("Reserve returned %v, %v", job, err)
+	}
+	if ok, err := job.Release(t.Context(), 0); !ok || err != nil {
+		t.Fatalf("Release returned %t, %v", ok, err)
+	}
+	if !cached() {
+		t.Error("the payload left the cache when its job was released")
+	}
+	if job, err = d.Reserve(t.Context(), []string{name}); err != nil || job == nil || string(job.Payload()) != `{"job":"app.Export"}` {
+		t.Fatalf("Reserve returned %v, %v after the release, want the job again", job, err)
+	}
+	if ok, err := job.Delete(t.Context()); !ok || err != nil {
+		t.Fatalf("Delete returned %t, %v", ok, err)
+	}
+	if cached() {
+		t.Error("the payload is still in the cache after its job was deleted")
+	}
+}
+
+func TestLaravelCloudForgetsTheOverflowedPayloadsOfFailedJobs(t *testing.T) {
+	store := cache.New(cache.NewMemoryStore(), "")
+	sqs := emulator(t, config.SQS{Overflow: true}, Options{Cache: store})
+	name := uniqueName("exports")
+	create(t, sqs, name)
+	url, _ := sqs.url(t.Context(), name)
+	viaSQS := overflowed(t, sqs, url, overflowPrefix+name)
+
+	agent := &cloudAgent{}
+	for _, id := range []string{"released", "failed"} {
+		key := overflowPrefix + name + id
+		if err := store.Put(t.Context(), key, `{"job":"app.Export"}`, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(envelope{Payload: &key, Cached: true})
+		agent.next = append(agent.next, map[string]any{"messageId": id, "receiptHandle": id, "body": string(body)})
+	}
+	options := Options{Cache: store, Logger: slog.New(slog.DiscardHandler)}
+	direct := NewCloud(sqs.cfg, config.Cloud{}, options)
+	viaAgent := NewCloud(sqs.cfg, config.Cloud{Agent: agent.serve(t)}, options)
+
+	job, err := direct.Reserve(t.Context(), []string{name})
+	if err != nil || job == nil {
+		t.Fatalf("Reserve returned %v, %v", job, err)
+	}
+	if ok, err := job.(queue.Failer).Fail(t.Context(), errors.New("the export failed")); !ok || err != nil {
+		t.Fatalf("Fail returned %t, %v", ok, err)
+	}
+	if viaSQS() {
+		t.Error("the payload of a job from SQS is still in the cache after the job failed")
+	}
+
+	released, _ := viaAgent.Reserve(t.Context(), []string{name})
+	if ok, err := released.Release(t.Context(), 0); !ok || err != nil {
+		t.Fatalf("Release returned %t, %v", ok, err)
+	}
+	failed, _ := viaAgent.Reserve(t.Context(), []string{name})
+	if ok, err := failed.(queue.Failer).Fail(t.Context(), errors.New("the export failed")); !ok || err != nil {
+		t.Fatalf("Fail returned %t, %v", ok, err)
+	}
+	for id, want := range map[string]bool{"released": true, "failed": false} {
+		if ok, _ := store.Has(t.Context(), overflowPrefix+name+id); ok != want {
+			t.Errorf("the agent's %s job's payload is cached: %t, want %t", id, ok, want)
+		}
+	}
+}
+
 func TestADelayLongerThanSQSAllowsIsSentInHops(t *testing.T) {
 	d := emulator(t, config.SQS{}, Options{})
 
