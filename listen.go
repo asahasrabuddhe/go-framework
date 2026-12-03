@@ -142,6 +142,21 @@ type queuedListener interface {
 	queued() (job any, connection string)
 }
 
+// withoutNil returns listeners without the nil ones, which the error names.
+func withoutNil(listeners []Listener) ([]Listener, error) {
+	var errs []error
+	kept := make([]Listener, 0, len(listeners))
+	for i, l := range listeners {
+		if l == nil {
+			errs = append(errs, fmt.Errorf("laravel: Options.Listeners[%d] is nil: list the value that laravel.Listen, laravel.ListenAtDispatch, or laravel.ListenQueued returns", i))
+			continue
+		}
+		kept = append(kept, l)
+	}
+
+	return kept, errors.Join(errs...)
+}
+
 // bind returns the event listeners that listeners make.
 func bind(listeners []Listener) []event.Listener {
 	bound := make([]event.Listener, len(listeners))

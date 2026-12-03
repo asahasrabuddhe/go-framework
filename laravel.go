@@ -451,6 +451,7 @@ func New(options Options) (*App, error) {
 	app := new(App)
 	root := config.Root()
 	cfg, env, packages, prepareErr := prepare(options, root)
+	appListeners, appListenersErr := withoutNil(options.Listeners)
 
 	logger, logs, loggerErr := newAppLogger(options, cfg, env, packages, prepareErr)
 	conn, dbErr := options.DB, error(nil)
@@ -478,7 +479,7 @@ func New(options Options) (*App, error) {
 	// listeners run. A failed broadcast doesn't stop them: a WebSocket push
 	// mustn't cost the email another listener sends.
 	broadcaster, broadcastErr := newBroadcaster(cfg, logger, app)
-	listeners := slices.Concat(packages.listeners, options.Listeners)
+	listeners := slices.Concat(packages.listeners, appListeners)
 	searcher, searchErr := search.New(search.Config{
 		Models: options.Searchable,
 		Engine: cfg.Search.Engine,
@@ -550,6 +551,7 @@ func New(options Options) (*App, error) {
 		socialErr,
 		searchErr,
 		prepareErr,
+		appListenersErr,
 		loggerErr,
 		dbErr,
 		connectionsErr,

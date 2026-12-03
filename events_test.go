@@ -3,6 +3,7 @@ package laravel_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -315,4 +316,22 @@ func TestAnEventThatRunsAtDispatchRunsEveryListenerInTheTransaction(t *testing.T
 		t.Fatal("the rolled-back transaction returned no error")
 	}
 	events.AssertDispatched(func(e stockReserved) bool { return e.Name == "Faked" })
+}
+
+func TestNilListenersStopTheApplication(t *testing.T) {
+	_, err := laravel.New(laravel.Options{
+		Config:    config.Default(),
+		Env:       config.NewEnv(nil),
+		Packages:  []laravel.Package{registerFunc(func(app *laravel.Registrar) { app.Listeners(nil) })},
+		Listeners: []laravel.Listener{laravel.ListenQueued(queueReceipt(t.Name())), nil},
+	})
+
+	for _, want := range []string{
+		"laravel: the package laravel_test.registerFunc: a listener is nil",
+		"laravel: Options.Listeners[1] is nil",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("New returned %v, want an error containing %q", err, want)
+		}
+	}
 }

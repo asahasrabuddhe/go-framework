@@ -210,7 +210,13 @@ func (r *Registrar) Commands(commands ...Command) {
 // Listeners registers event [Listener] values that run before the
 // application's own listeners in [Options.Listeners] for the same events.
 func (r *Registrar) Listeners(listeners ...Listener) {
-	r.listeners = append(r.listeners, listeners...)
+	for _, l := range listeners {
+		if l == nil {
+			r.problems = append(r.problems, errors.New("a listener is nil: list the value that laravel.Listen, laravel.ListenAtDispatch, or laravel.ListenQueued returns"))
+			continue
+		}
+		r.listeners = append(r.listeners, l)
+	}
 }
 
 // Mailer registers a named [mail.Transport] that MAIL_MAILER can select. A
