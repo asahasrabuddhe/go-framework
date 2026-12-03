@@ -44,6 +44,103 @@ func TestScopedKeepsAnOrAmongTheConditionsItAdds(t *testing.T) {
 	})
 }
 
+func TestNestedScopesPreserveConditionsAndOuterVisibility(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		posts := db.Table("dbtest_posts").On(conn)
+		onlyPublished := func(q *db.Query) *db.Query {
+			return q.WhereNotNull("published_at")
+		}
+		hasVotes := func(q *db.Query) *db.Query {
+			return q.Where("votes", ">", 0)
+		}
+
+		draftOrHello := posts.Where("title", "=", "Draft").OrWhere("title", "=", "Hello")
+
+		for _, c := range []struct {
+			name  string
+			query *db.Query
+			want  []string
+		}{
+			{
+				"inner scope followed by condition",
+				draftOrHello.Scope(func(q *db.Query) *db.Query {
+					return q.Scope(onlyPublished).Where("votes", ">", 0)
+				}),
+				[]string{"Hello"},
+			},
+			{
+				"composed inner scopes",
+				draftOrHello.Scope(func(q *db.Query) *db.Query {
+					return q.Scope(onlyPublished).Scope(hasVotes)
+				}),
+				[]string{"Hello"},
+			},
+			{
+				"inner scope followed by or after three top-level conditions",
+				posts.Where("title", "=", "Hello").OrWhere("votes", "=", 12).OrWhere("votes", "=", 0).
+					Scope(func(q *db.Query) *db.Query {
+						return q.Scope(onlyPublished).OrWhere("title", "=", "Draft")
+					}),
+				[]string{"Hello"},
+			},
+			{
+				"condition before inner scope",
+				draftOrHello.Scope(func(q *db.Query) *db.Query {
+					return q.Where("votes", "<", 100).Scope(hasVotes)
+				}),
+				[]string{"Hello"},
+			},
+			{
+				"or inside outer scope before inner scope",
+				posts.Where("votes", "<", 100).Scope(func(q *db.Query) *db.Query {
+					return q.Where("title", "=", "Hello").OrWhere("title", "=", "Draft").Scope(hasVotes)
+				}),
+				[]string{"Hello"},
+			},
+			{
+				"scope adding only order and limit preserves prior wheres",
+				posts.WhereNotNull("published_at").Scope(func(q *db.Query) *db.Query {
+					return q.OrderByDesc("votes").Limit(1)
+				}),
+				[]string{"Popular"},
+			},
+			{
+				"subquery derived from q inside scope keeps outer wheres",
+				posts.WhereNotNull("published_at").Scope(func(q *db.Query) *db.Query {
+					return q.WhereIn("votes", q.SelectRaw("max(votes)"))
+				}),
+				[]string{"Popular"},
+			},
+			{
+				"union derived from q inside scope keeps outer wheres and groups prior OR",
+				posts.Select("title").Where("title", "=", "Draft").OrWhere("title", "=", "Popular").
+					Scope(func(q *db.Query) *db.Query {
+						return q.Where("votes", "=", 99).Union(q.Where("votes", "<", 100))
+					}).OrderBy("title"),
+				[]string{"Popular"},
+			},
+			{
+				"scope returning a fresh query preserves outer wheres",
+				posts.WhereNotNull("published_at").Scope(func(*db.Query) *db.Query {
+					return db.Table("dbtest_posts").On(conn).Where("votes", ">", 50)
+				}),
+				[]string{"Popular"},
+			},
+		} {
+			if got := titles(t, c.query); !slices.Equal(got, c.want) {
+				t.Errorf("%s: kept %v, want %v", c.name, got, c.want)
+			}
+		}
+
+		failed := posts.Where("votes", "~~", 1).Scope(func(*db.Query) *db.Query {
+			return db.Table("dbtest_posts").On(conn).Where("votes", ">", 50)
+		})
+		if _, err := failed.Count(t.Context()); err == nil {
+			t.Error("scope returning a fresh query dropped an earlier error")
+		}
+	})
+}
+
 func TestUnionsCombineRowsUnderTheFirstQuerysOrderAndLimit(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
 		ctx := conn.Context(t.Context())

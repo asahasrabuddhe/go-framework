@@ -460,6 +460,7 @@ func (q *Query) grouped() *Query {
 	}
 	c := q.clone()
 	c.wheres = []condition{{"and", parenthesized(q.wheres)}}
+	c.scope = nil
 
 	return c
 }

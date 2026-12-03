@@ -44,6 +44,8 @@ type Query struct {
 	// with "" for a subquery.
 	joined []string
 	wheres []condition
+	// scope is the active Scope call's floor in wheres, or nil outside Scope.
+	scope *scopeFrame
 	// groups are the columns that GroupBy groups by.
 	groups  []string
 	havings []condition
@@ -530,22 +532,56 @@ func (q *Query) WhereGroupOn(group func(conn *DB, q *Query) *Query) *Query {
 	})
 }
 
+// A scopeFrame marks where an active [Query.Scope] call's own conditions start
+// in Query.wheres, so nested scopes only regroup conditions inside their
+// enclosing scope and Scope can tell whether its callback built on base.
+type scopeFrame struct {
+	floor int
+}
+
 // Scope applies scope to q and parenthesizes any conditions scope adds so an
 // [Query.OrWhere] inside scope cannot broaden conditions outside it. If q
 // already contains top-level OR conditions, Scope parenthesizes them too so
 // the scoped conditions constrain all prior branches.
 func (q *Query) Scope(scope func(q *Query) *Query) *Query {
-	scoped := scope(q)
-	if scoped.err != nil || len(scoped.wheres) <= len(q.wheres) {
-		return scoped
+	parentFloor := 0
+	if q.scope != nil {
+		parentFloor = q.scope.floor
 	}
 
 	before := slices.Clone(q.wheres)
-	if slices.ContainsFunc(before[min(1, len(before)):], func(c condition) bool { return c.boolean == "or" }) {
-		before = []condition{{"and", parenthesized(before)}}
+	segment := before[parentFloor:]
+	if slices.ContainsFunc(segment[min(1, len(segment)):], func(c condition) bool { return c.boolean == "or" }) {
+		before = append(before[:parentFloor:parentFloor], condition{"and", parenthesized(segment)})
 	}
+
+	frame := &scopeFrame{floor: len(before)}
+	base := q.clone()
+	base.wheres = before
+	base.scope = frame
+
+	scoped := scope(base)
+	if q.err != nil {
+		return q
+	}
+	if scoped.err != nil {
+		return scoped
+	}
+
+	added := scoped.wheres
+	if scoped.scope == frame {
+		added = scoped.wheres[frame.floor:]
+	}
+
 	c := scoped.clone()
-	c.wheres = append(before, condition{"and", parenthesized(scoped.wheres[len(q.wheres):])})
+	c.scope = q.scope
+	if len(added) == 0 {
+		c.wheres = slices.Clone(q.wheres)
+
+		return c
+	}
+
+	c.wheres = append(slices.Clone(before), condition{"and", parenthesized(slices.Clone(added))})
 
 	return c
 }

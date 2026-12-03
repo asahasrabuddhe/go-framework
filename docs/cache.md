@@ -80,7 +80,7 @@ CACHE_STORE=database
 
 The `memory` store works well while your application runs on a single server and doesn't need its cache to survive a restart.
 
-Laravel puts `CACHE_PREFIX` in front of every cache key, so applications that share a store don't read each other's values. The prefix defaults to one built from your application's name, such as `laravel_cache_`.
+Laravel puts `CACHE_PREFIX` in front of every cache key, so applications that share a store don't read each other's values. The prefix defaults to one built from your application's name (like `laravel_cache_`).
 
 <a name="the-database-store"></a>
 ### The database store
@@ -140,7 +140,7 @@ Laravel logs a warning when a store starts failing. Values aren't copied between
 <a name="using-several-stores"></a>
 ### Using several stores
 
-Most applications only need the store that `CACHE_STORE` selects. Sometimes you'll want a second store as well, such as keeping reports in the database while everything else is in Redis. Pass the store's name to `cache.Named`, which returns a `*cache.Cache` with a method for each function on this page:
+Most applications only need the store that `CACHE_STORE` selects. Sometimes you'll want a second store as well, for example keeping reports in the database while everything else is in Redis. Pass the store's name to `cache.Named`, which returns a `*cache.Cache` with a method for each function on this page:
 
 ```go
 reports := cache.Named(r, "database")
@@ -160,7 +160,7 @@ total, err := reports.Remember[int](
 <a name="using-the-cache"></a>
 ## Using the cache
 
-The `cache` package's functions, such as `Get` and `Remember`, take a `context.Context` first and use the cache of the application that the context carries. In a handler, pass the request, `r`. A [queued job](queues.md), an [event listener](events.md), or a [console command](console.md) passes the `ctx` it receives, so the same caching code works in each of them.
+The `cache` package's functions (`Get`, `Remember`, and the rest) take a `context.Context` first and use the cache of the application that the context carries. In a handler, pass the request, `r`. A [queued job](queues.md), an [event listener](events.md), or a [console command](console.md) passes the `ctx` it receives, so the same caching code works in each of them.
 
 If you'd like to use the cache in a goroutine that outlives the request, start the goroutine with [`r.Background`](context.md#background-work) and use the context it gives your function, rather than starting a goroutine of your own with `go`.
 
@@ -302,7 +302,7 @@ Each running process keeps a `memory` store of its own, so `cache:clear` can't c
 <a name="memoizing-reads"></a>
 ### Memoizing reads
 
-When a single request reads the same cache key several times, such as a settings value that a middleware, the layout, and the handler each need, `cache.Memo` avoids the extra round trips to the store. It returns the default store with a memo, which keeps each value it reads in memory for the rest of the current request:
+When a single request reads the same cache key several times (a settings value that a middleware, the layout, and the handler each need, for example), `cache.Memo` avoids the extra round trips to the store. It returns the default store with a memo, which keeps each value it reads in memory for the rest of the current request:
 
 ```go
 settings := cache.Memo(r)
@@ -311,12 +311,12 @@ theme, ok, err := settings.Get[string](r, "settings:theme") // Reads the store..
 theme, ok, err = settings.Get[string](r, "settings:theme")  // Served from memory...
 ```
 
-Every `cache.Memo(r)` in one request shares the same memo, so a middleware and a handler read the store once between them. To memoize another store, call `Memo` on it, as in `cache.Named(r, "database").Memo()`. Writing or forgetting a key clears its memoized value, so the request always sees its own writes.
+Every `cache.Memo(r)` in one request shares the same memo, so a middleware and a handler read the store once between them. To memoize another store, call `Memo` on it: `cache.Named(r, "database").Memo()`. Writing or forgetting a key clears its memoized value, so the request always sees its own writes.
 
 <a name="atomic-locks"></a>
 ## Atomic locks
 
-Atomic locks let you coordinate work so only one process runs a critical section at a time, such as generating an expensive report that several users request at once. Locks on the `database` and `redis` stores are shared by every process and server. Locks on the `memory` store only coordinate within a single process, and the `discard` store doesn't enforce locks.
+Atomic locks let you coordinate work so only one process runs a critical section at a time, like generating an expensive report that several users request at once. Locks on the `database` and `redis` stores are shared by every process and server. Locks on the `memory` store only coordinate within a single process, and the `discard` store doesn't enforce locks.
 
 <a name="managing-locks"></a>
 ### Managing locks
@@ -367,7 +367,7 @@ if err != nil {
 
 To manage acquisition and release yourself, such as when [refreshing a lock](#refreshing-locks) or releasing it in another process, call `Acquire` or `Block` paired with `defer lock.Release(r)`.
 
-To handle a timeout yourself, such as to ask the user to try again later, check the error with `errors.AsType`:
+To handle a timeout yourself (to ask the user to try again later, for example), check the error with `errors.AsType`:
 
 ```go
 if _, ok := errors.AsType[*cache.LockTimeoutError](err); ok {
@@ -383,7 +383,7 @@ When protecting a [database transaction](database.md#transactions) with a lock, 
 <a name="managing-locks-across-processes"></a>
 ### Managing locks across processes
 
-Sometimes you need to take a lock in one process and release it in another, such as taking a lock in a handler and releasing it when a [queued job](queues.md) completes. `Owner` returns the token that identifies the lock's holder, so pass that token to the job:
+Sometimes you need to take a lock in one process and release it in another, like taking a lock in a handler and releasing it when a [queued job](queues.md) completes. `Owner` returns the token that identifies the lock's holder, so pass that token to the job:
 
 ```go
 package podcasts
@@ -486,7 +486,7 @@ for month := 1; month <= 12; month++ {
 
 If the lock expired and nobody else took it in the meantime, `Refresh` takes it again and reports `true`. Another process could have done some of the work while the lock was free, so refresh before each step rather than after it.
 
-Because a restored lock doesn't know its original lifetime, extend it with `RefreshFor` instead, such as `RefreshFor(ctx, 2*time.Minute)`.
+Because a restored lock doesn't know its original lifetime, extend it with `RefreshFor` instead (`RefreshFor(ctx, 2*time.Minute)`).
 
 <a name="logging"></a>
 ## Logging
@@ -508,7 +508,7 @@ LOG_LEVEL=debug
 <a name="cache-stores-of-your-own"></a>
 ## Cache stores of your own
 
-To store cached values in a backend without a built-in store, such as Memcached, implement the `cache.Store` interface. Your store only needs to keep bytes by key; Laravel handles JSON encoding, key prefixes, lifetimes, and logging for you:
+To store cached values in a backend without a built-in store, like Memcached, implement the `cache.Store` interface. Your store only needs to keep bytes by key; Laravel handles JSON encoding, key prefixes, lifetimes, and logging for you:
 
 ```go
 type Store interface {
@@ -548,7 +548,7 @@ A [package](packages.md#what-a-package-can-add) registers a store the same way i
 CACHE_STORE=memcached
 ```
 
-The name works everywhere else a store's name does, such as `cache.Named(r, "memcached")` or `CACHE_FAILOVER_STORES=memcached,memory`. A store with the name of a built-in store, such as `redis`, replaces the built-in store.
+The name works everywhere else a store's name does, including `cache.Named(r, "memcached")` and `CACHE_FAILOVER_STORES=memcached,memory`. A store with the name of a built-in store, like `redis`, replaces the built-in store.
 
 <a name="testing"></a>
 ## Testing
@@ -578,4 +578,4 @@ func TestReportsAreCached(t *testing.T) {
 }
 ```
 
-Cached values expire on the application's clock, so you may test what happens once a value expires using [time travel](testing.md#time-travel), such as `client.Travel(2 * time.Hour)`, instead of waiting.
+Cached values expire on the application's clock, so you may test what happens once a value expires using [time travel](testing.md#time-travel) (`client.Travel(2 * time.Hour)`) instead of waiting.

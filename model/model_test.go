@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -572,6 +573,69 @@ func TestIncrementAddsInTheDatabase(t *testing.T) {
 		}
 		if refreshed := find(t, conn, "draft"); refreshed.UpdatedAt == nil {
 			t.Error("a query's Decrement left updated_at unset")
+		}
+	})
+}
+
+// TestWritesReadTheirRowsBackFromTheWriter gives the connection a read
+// replica whose tables are empty, as a replica that lags the writer is.
+// PostgreSQL and SQLite return written rows, so only MySQL and MariaDB
+// read them back.
+func TestWritesReadTheirRowsBackFromTheWriter(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		if conn.Dialect() != db.MySQL && conn.Dialect() != db.MariaDB {
+			t.Skip("the database returns written rows")
+		}
+		writer, err := url.Parse(os.Getenv("LARAVEL_TEST_MYSQL_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer.Scheme = conn.Dialect().String()
+		replica := *writer
+		replica.Path = "/modeltest_replica"
+		ctx := t.Context()
+		if _, err := conn.Exec(ctx, "create database if not exists modeltest_replica"); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{"modeltest_posts", "modeltest_tickets"} {
+			for _, statement := range []string{
+				"drop table if exists modeltest_replica." + table,
+				"create table modeltest_replica." + table + " like " + table,
+			} {
+				if _, err := conn.Exec(ctx, statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+		}
+
+		replicated, err := db.Open(db.Config{URL: writer.String(), ReadHosts: []string{replica.String()}}, mysql.Driver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = replicated.Close() })
+		ctx = replicated.Context(ctx)
+
+		post := Post{Title: "Fresh", Slug: "fresh"}
+		if err := model.Create(ctx, &post); err != nil {
+			t.Fatal(err)
+		}
+		if post.ID == 0 || post.Status != "draft" {
+			t.Errorf("the created post is %+v, want an ID and the default status", post)
+		}
+		if err := model.Update(ctx, &post, db.Values{"title": "Edited"}); err != nil || post.Title != "Edited" {
+			t.Errorf("Update left the title %q (%v), want Edited", post.Title, err)
+		}
+		if err := model.Increment(ctx, &post, "votes", 3); err != nil || post.Votes != 3 {
+			t.Errorf("Increment left %d votes (%v), want 3", post.Votes, err)
+		}
+		post.Status = "published"
+		if err := model.Save(ctx, &post); err != nil || post.Status != "published" || post.UpdatedAt == nil {
+			t.Errorf("after Save the post is %+v (%v), want it published and updated_at set", post, err)
+		}
+
+		var ticket Ticket
+		if err := model.Create(ctx, &ticket); err != nil || ticket.ID == 0 || ticket.Priority != 3 {
+			t.Errorf("the created ticket is %+v (%v), want an ID and the default priority, 3", ticket, err)
 		}
 	})
 }
