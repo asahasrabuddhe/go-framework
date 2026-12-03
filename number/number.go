@@ -42,8 +42,12 @@ func Format[N Number](n N, decimals ...int) string {
 	if len(decimals) > 0 {
 		places = decimals[0]
 	}
-	if reflect.ValueOf(n).CanFloat() {
-		return grouped(strconv.FormatFloat(round(float64(n), places), 'f', places, 64))
+	if v := reflect.ValueOf(n); v.CanFloat() {
+		bits := 64
+		if v.Kind() == reflect.Float32 {
+			bits = 32
+		}
+		return grouped(round(float64(n), bits, places))
 	}
 	sign, magnitude := signMagnitude(n)
 	var tail string
@@ -161,25 +165,44 @@ func Abbreviate[N Number](n N) string {
 }
 
 func scaled(n, step float64, units []string) string {
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return round(n, 64, 0)
+	}
 	unit := 0
 	for math.Abs(n) >= step && unit < len(units)-1 {
 		n /= step
 		unit++
 	}
 
-	return strconv.FormatFloat(round(n, 1), 'f', -1, 64) + units[unit]
+	return strings.TrimSuffix(round(n, 64, 1), ".0") + units[unit]
 }
 
-// round rounds n to places decimal places, rounding halves away from zero so
-// 1234.5 rounds to 1235. Negative values that round to zero return positive 0.
-func round(n float64, places int) float64 {
-	scale := math.Pow10(places)
-	rounded := math.Round(n*scale) / scale
-	if rounded == 0 {
-		return 0
+// round formats n rounded half away from zero to places decimal places, so
+// 1234.5 rounds to 1235. It rounds the shortest decimal that reads back as n,
+// so 1.005 rounds to 1.01 even though the nearest float64 is just below 1.005.
+// Negative values that round to zero return positive 0, NaN returns "NaN", and
+// infinities return "∞" or "-∞".
+func round(n float64, bits, places int) string {
+	switch {
+	case math.IsNaN(n):
+		return "NaN"
+	case math.IsInf(n, 1):
+		return "∞"
+	case math.IsInf(n, -1):
+		return "-∞"
+	}
+	mantissa, exponent, _ := strings.Cut(strconv.FormatFloat(n, 'e', -1, bits), "e")
+	e, _ := strconv.Atoi(exponent)
+	shifted, err := numeric.Parse(mantissa + "e" + strconv.Itoa(e+places))
+	if err != nil {
+		return strconv.FormatFloat(n, 'f', places, bits)
+	}
+	rounded, err := numeric.Parse(shifted.Round(0).String() + "e" + strconv.Itoa(-places))
+	if err != nil {
+		return strconv.FormatFloat(n, 'f', places, bits)
 	}
 
-	return rounded
+	return rounded.String()
 }
 
 // Percentage formats n as a percentage string, rounded to the given number of

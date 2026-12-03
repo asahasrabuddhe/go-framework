@@ -1,6 +1,7 @@
 package number_test
 
 import (
+	"math"
 	"testing"
 
 	"go.laravel.com/number"
@@ -44,6 +45,59 @@ func TestNumbers(t *testing.T) {
 	for _, test := range tests {
 		if test.got != test.want {
 			t.Errorf("%s: got %q, want %q", test.name, test.got, test.want)
+		}
+	}
+}
+
+func TestRoundingHalvesOfTheDecimalShown(t *testing.T) {
+	tests := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"Format(1.005, 2)", number.Format(1.005, 2), "1.01"},
+		{"Format(2.675, 2)", number.Format(2.675, 2), "2.68"},
+		{"Format(0.285, 2)", number.Format(0.285, 2), "0.29"},
+		{"Format(1.015, 2)", number.Format(1.015, 2), "1.02"},
+		{"Format(-1.005, 2)", number.Format(-1.005, 2), "-1.01"},
+		{"Format(1.0049999, 2)", number.Format(1.0049999, 2), "1.00"},
+		{"Format(float32(2.675), 2)", number.Format(float32(2.675), 2), "2.68"},
+		{"Format(1234.5, -1)", number.Format(1234.5, -1), "1,230"},
+		{"Format(1250.0, -2)", number.Format(1250.0, -2), "1,300"},
+		{"Format(49.9, -2)", number.Format(49.9, -2), "0"},
+		{"Format(1e21, 2)", number.Format(1e21, 2), "1,000,000,000,000,000,000,000.00"},
+		{"Format(5e-324, 2)", number.Format(5e-324, 2), "0.00"},
+		{"Format(0.1, 20)", number.Format(0.1, 20), "0.10000000000000000000"},
+		{`Currency(1.005, "USD")`, number.Currency(1.005, "USD"), "$1.01"},
+		{`Currency(2.5, "JPY")`, number.Currency(2.5, "JPY"), "¥3"},
+		{"Percentage(0.285, 2)", number.Percentage(0.285, 2), "0.29%"},
+		{"Abbreviate(1_050_000)", number.Abbreviate(1_050_000), "1.1M"},
+		{"FileSize(0.15)", number.FileSize(0.15), "0.2 B"},
+	}
+	for _, test := range tests {
+		if test.got != test.want {
+			t.Errorf("%s = %q, want %q", test.name, test.got, test.want)
+		}
+	}
+}
+
+func TestFormattingNonFiniteNumbers(t *testing.T) {
+	tests := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"Format(+Inf)", number.Format(math.Inf(1)), "∞"},
+		{"Format(-Inf, 2)", number.Format(math.Inf(-1), 2), "-∞"},
+		{"Format(NaN)", number.Format(math.NaN()), "NaN"},
+		{`Currency(-Inf, "USD")`, number.Currency(math.Inf(-1), "USD"), "-$∞"},
+		{"Percentage(+Inf)", number.Percentage(math.Inf(1)), "∞%"},
+		{"Abbreviate(+Inf)", number.Abbreviate(math.Inf(1)), "∞"},
+		{"FileSize(NaN)", number.FileSize(math.NaN()), "NaN"},
+	}
+	for _, test := range tests {
+		if test.got != test.want {
+			t.Errorf("%s = %q, want %q", test.name, test.got, test.want)
 		}
 	}
 }

@@ -212,7 +212,7 @@ When you show a count, a file's size, or a rank, you'll want it formatted the wa
 | `number.Percentage(87.25, 1)` | `87.3%` |
 | `number.Ordinal(22)` | `22nd` |
 
-A half rounds away from zero, so `number.Format(1234.5)` is `1,235`. Every function uses English formats, which put a comma between thousands and a period before decimals.
+A half rounds away from zero, so `number.Format(1234.5)` is `1,235` and `number.Format(1.005, 2)` is `1.01`. A `NaN` shows as `NaN`, and infinities as `∞` and `-∞`. Every function uses English formats, which put a comma between thousands and a period before decimals.
 
 <a name="money"></a>
 ### Money
@@ -239,4 +239,4 @@ number.Currency(invoice.Total.Round(2).Float64(), "USD") // $1,883.55
 ```
 
 > [!WARNING]
-> Round a `numeric.Decimal` before you convert it. A `float64` can't hold every half cent exactly, so an unrounded `1.005` shows as `$1.00` rather than `$1.01`.
+> Round a `numeric.Decimal` before you convert it. A `float64` holds only about 16 significant digits, so an unrounded `12345678901234.565` shows as `$12,345,678,901,234.56` rather than `$12,345,678,901,234.57`.
