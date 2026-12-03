@@ -184,7 +184,9 @@ func (o Options) backoff(attempt int) time.Duration {
 // error reporting HTTP 429 with a Retry-After header in seconds, the worker
 // releases the job until that wait elapses, as if [Release] had been returned.
 // If the wait extends past [Options.RetryFor], the worker fails the job
-// permanently.
+// permanently. Like any release, it counts toward [Options.Tries], so a
+// rate-limited job needs a RetryFor: with the default options, the worker
+// fails the released job when it next picks it up, without running it.
 type Middleware func(ctx context.Context, next func(ctx context.Context) error) error
 
 // A definition is a job or callback type that the queue may store: how to

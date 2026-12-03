@@ -297,7 +297,13 @@ type briefLimitedJob struct{ limitedJob }
 
 func (briefLimitedJob) JobOptions() queue.Options { return queue.Options{RetryFor: 30 * time.Second} }
 
-var testJobs = []any{noteJob{}, retriedJob{}, triedJob{}, waitingJob{}, optionsJob{}, uploadJob{}, slowJob{}, numberJob{}, debouncedJob{}, guardedJob{}, batchNotes{}, chainNotes{}, pollJob{}, limitedJob{}, briefLimitedJob{}}
+// triedLimitedJob is a limitedJob with the default options: one try and no
+// RetryFor.
+type triedLimitedJob struct{ limitedJob }
+
+func (triedLimitedJob) JobOptions() queue.Options { return queue.Options{} }
+
+var testJobs = []any{noteJob{}, retriedJob{}, triedJob{}, waitingJob{}, optionsJob{}, uploadJob{}, slowJob{}, numberJob{}, debouncedJob{}, guardedJob{}, batchNotes{}, chainNotes{}, pollJob{}, limitedJob{}, briefLimitedJob{}, triedLimitedJob{}}
 
 func queueOptions(cfg *config.Config) laravel.Options {
 	return laravel.Options{Config: cfg, Jobs: testJobs, Drivers: databaseDrivers}
@@ -782,6 +788,24 @@ func TestARateLimitedJobWaitsForTheLimitUntilItsRetryForEnds(t *testing.T) {
 		if got := noted(quiet); len(got) != 1 {
 			t.Errorf("the quiet jobs ran %d times, want once", len(got))
 		}
+	})
+}
+
+func TestARateLimitedJobWithoutRetryForFailsOnceItsOneTryIsUsed(t *testing.T) {
+	eachQueueDatabase(t, func(t *testing.T, client *laraveltest.Client, conn *db.DB) {
+		key := noteKey(t)
+		if _, err := queue.Bulk(client.Context(), triedLimitedJob{limitedJob{Key: key}}, triedLimitedJob{limitedJob{Key: key}}); err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful().AssertErrorOutputContains("triedLimitedJob released")
+
+		client.Travel(time.Minute + time.Second)
+		client.Command("queue:work --stop-when-empty").AssertSuccessful().AssertErrorOutputContains("triedLimitedJob failed")
+
+		if got := noted(key); len(got) != 1 {
+			t.Errorf("the jobs ran %d times, want once, since the released job has no tries left", len(got))
+		}
+		client.AssertDatabaseHas("apptest_failed_jobs", db.Values{"error": "queue: go.laravel.com_test.triedLimitedJob has been attempted more than its 1 Tries allow"})
 	})
 }
 

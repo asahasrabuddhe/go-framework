@@ -654,7 +654,7 @@ func (j ProcessPodcast) Handle(ctx context.Context) error {
 - `queue.Delete()` removes the job from the queue without retrying it.
 - `queue.Fail(err)` fails the job permanently with `err`, without further retries.
 
-Any other error fails the attempt, and the worker retries the job if its options allow. The one exception is a [rate limit](rate-limiting.md#outside-a-request)'s `*rate.TooManyAttemptsError`: returning it releases the job back onto the queue until the rate limit allows it to run, and fails the job permanently if that wait would run past its `RetryFor`.
+Any other error fails the attempt, and the worker retries the job if its options allow. The one exception is a [rate limit](rate-limiting.md#outside-a-request)'s `*rate.TooManyAttemptsError`: returning it releases the job back onto the queue until the rate limit allows it to run, and fails the job permanently if that wait would run past its `RetryFor`. Like any release, it counts toward `Tries`, so a job with the default options, one try and no `RetryFor`, fails permanently when the worker next picks it up. Give rate-limited jobs a `RetryFor`.
 
 <a name="handling-failures"></a>
 ### Handling failures
@@ -681,7 +681,7 @@ When multiple jobs share the same guard or rate-limiting logic, such as staying 
 <a name="defining-middleware"></a>
 ### Defining middleware
 
-A job middleware is a `queue.Middleware`: a function that receives the attempt's `ctx` and a `next` function representing the rest of the job. For example, this middleware [rate limits](rate-limiting.md#outside-a-request) mail jobs to 14 per second across all workers. When a job is over the limit, `rate.Attempt` returns a `*rate.TooManyAttemptsError`, and the worker releases the job back onto the queue until capacity is available:
+A job middleware is a `queue.Middleware`: a function that receives the attempt's `ctx` and a `next` function representing the rest of the job. For example, this middleware [rate limits](rate-limiting.md#outside-a-request) mail jobs to 14 per second across all workers. When a job is over the limit, `rate.Attempt` returns a `*rate.TooManyAttemptsError`, and the worker releases the job back onto the queue until capacity is available. The release counts toward the job's `Tries`, so a job using this middleware needs a `RetryFor`, as `SendNewsletter` has in [Assigning middleware to jobs](#assigning-middleware-to-jobs). Without one, the job fails permanently the next time the worker picks it up, without running:
 
 ```go
 // jobs/middleware.go
