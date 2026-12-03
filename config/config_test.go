@@ -503,6 +503,33 @@ func TestInvalidSettingsKeepTheirDefaultsAndAreAllReported(t *testing.T) {
 	}
 }
 
+func TestValuesOutOfRangeForTheirTypeKeepTheirDefaults(t *testing.T) {
+	for _, tt := range []struct {
+		name, value string
+		read        func(config.Config) any
+		want        any
+		err         string
+	}{
+		{"SESSION_LIFETIME", "999999999999999", func(c config.Config) any { return c.Session.Lifetime }, 2 * time.Hour, "which is over 153722867 minutes, the longest a time.Duration holds"},
+		{"SERVER_SHUTDOWN_TIMEOUT", "99999999999999", func(c config.Config) any { return c.Server.ShutdownTimeout }, 20 * time.Second, "which is over 9223372036 seconds, the longest a time.Duration holds"},
+		{"REVERB_APP_PING_INTERVAL", "9223372037", func(c config.Config) any { return c.Reverb.Apps[0].PingInterval }, time.Minute, "which is over 9223372036 seconds, the longest a time.Duration holds"},
+		{"OTEL_TRACES_SAMPLER_ARG", "NaN", func(c config.Config) any { return c.Tracing.SamplerRatio }, 1.0, "which isn't a number from 0 to 1"},
+		{"OTEL_TRACES_SAMPLER_ARG", "-Inf", func(c config.Config) any { return c.Tracing.SamplerRatio }, 1.0, "which isn't a number from 0 to 1"},
+	} {
+		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
+			env := config.NewEnv(map[string]string{"REVERB_APP_ID": "app", tt.name: tt.value})
+
+			if got := tt.read(*config.FromEnv(env)); got != tt.want {
+				t.Errorf("%s=%s gave %v, want the default %v", tt.name, tt.value, got, tt.want)
+			}
+			want := fmt.Sprintf("config: %s is set to %q, %s", tt.name, tt.value, tt.err)
+			if err := env.Err(); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("Err() = %v, want it to contain %q", err, want)
+			}
+		})
+	}
+}
+
 func TestBlankValuesCountAsUnset(t *testing.T) {
 	for _, value := range []string{"", "null", "(null)", "NULL", "empty", "(empty)", `"null"`, `'(empty)'`, "  "} {
 		env := config.NewEnv(map[string]string{"SESSION_DOMAIN": value})

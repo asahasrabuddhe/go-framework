@@ -19,6 +19,8 @@ package config
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -299,7 +301,7 @@ func FromEnv(env *Env) *Config {
 			Connection:    env.String("SESSION_CONNECTION", ""),
 			Table:         env.String("SESSION_TABLE", "sessions"),
 			Lottery:       lottery.Odds(2, 100),
-			Lifetime:      time.Duration(env.Value("SESSION_LIFETIME", 120, parseCount)) * time.Minute,
+			Lifetime:      env.Value("SESSION_LIFETIME", 120*time.Minute, durationOf(parseCount, time.Minute, "minutes")),
 			ExpireOnClose: env.Bool("SESSION_EXPIRE_ON_CLOSE", false),
 			Encrypt:       env.Bool("SESSION_ENCRYPT", false),
 			Cookie:        env.String("SESSION_COOKIE", slug(name)+"_session"),
@@ -364,7 +366,7 @@ func serverFromEnv(env *Env, cloud bool) Server {
 	return Server{
 		Host:            env.String("SERVER_HOST", host),
 		Port:            env.Value("SERVER_PORT", port, parsePort),
-		ShutdownTimeout: time.Duration(env.Value("SERVER_SHUTDOWN_TIMEOUT", 20, parseCount)) * time.Second,
+		ShutdownTimeout: env.Value("SERVER_SHUTDOWN_TIMEOUT", 20*time.Second, durationOf(parseCount, time.Second, "seconds")),
 		MaxFileUploads:  env.Value("SERVER_MAX_FILE_UPLOADS", 20, parseCount),
 		MaxInputVars:    env.Value("SERVER_MAX_INPUT_VARS", 1000, parseCount),
 		MaxConnections:  env.Value("SERVER_MAX_CONNECTIONS", 8192, parseCount),
@@ -396,6 +398,22 @@ func parseCount(value string) (int, error) {
 	}
 
 	return n, nil
+}
+
+// durationOf returns a parser that reads a count of unit with parse, and
+// refuses a count that would overflow a time.Duration.
+func durationOf(parse func(string) (int, error), unit time.Duration, units string) func(string) (time.Duration, error) {
+	return func(value string) (time.Duration, error) {
+		n, err := parse(value)
+		if err != nil {
+			return 0, err
+		}
+		if most := math.MaxInt64 / unit; time.Duration(n) > most {
+			return 0, fmt.Errorf("is over %d %s, the longest a time.Duration holds", most, units)
+		}
+
+		return time.Duration(n) * unit, nil
+	}
 }
 
 func parseSecure(value string) (Secure, error) {

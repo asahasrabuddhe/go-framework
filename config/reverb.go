@@ -160,7 +160,7 @@ func reverbFromEnv(env *Env) Reverb {
 func reverbAppFromEnv(env *Env) ReverbApp {
 	app := NewReverbApp(env.String("REVERB_APP_ID", ""), env.String("REVERB_APP_KEY", ""), env.String("REVERB_APP_SECRET", ""))
 	seconds := func(name string, fallback time.Duration) time.Duration {
-		return time.Duration(env.Value(name, int(fallback/time.Second), parseSeconds)) * time.Second
+		return env.Value(name, fallback, durationOf(parseSeconds, time.Second, "seconds"))
 	}
 
 	if origins := env.List("REVERB_APP_ALLOWED_ORIGINS"); len(origins) > 0 {

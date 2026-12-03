@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -114,7 +115,8 @@ func parseSampler(value string) (string, error) {
 
 func parseRatio(value string) (float64, error) {
 	ratio, err := strconv.ParseFloat(value, 64)
-	if err != nil || ratio < 0 || ratio > 1 {
+	// NaN compares false with everything, so it's refused by name.
+	if err != nil || math.IsNaN(ratio) || ratio < 0 || ratio > 1 {
 		return 0, errors.New("isn't a number from 0 to 1")
 	}
 
