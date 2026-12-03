@@ -387,6 +387,8 @@ posts, err := search.Query[models.Post](params.Q).
 
 Pass each filter a value of the field's type, such as an integer for `team_id`, a `bool` for `published`, or a `time.Time` for `created_at`. Laravel sends the value to the engine as you pass it, converting a `time.Time` to the Unix seconds the index holds, so parse a date or a number read from the query string before you filter by it.
 
+To match documents whose field is empty, pass `nil`, or a nil pointer such as a nil `*time.Time`. `WhereEq("archived_at", nil)` keeps the documents without a value, as `IS NULL` does in a model query, and `WhereNe` keeps the others. A database's `IN` never matches null, so a search returns an error for `nil` in `WhereIn` or `WhereNotIn` on Meilisearch, Typesense, and Turbopuffer, rather than match differently from the `database` engine. Typesense has no null to filter by at all, so it returns an error for any `nil` filter value; filter by a field that always holds a value instead, such as a `published` boolean.
+
 Each `Where` method adds a condition that every match must pass. To match any of several values of one field, such as posts in either of two categories, use `WhereIn`:
 
 ```go

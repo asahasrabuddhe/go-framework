@@ -108,7 +108,11 @@ func (e *Engine) Delete(ctx context.Context, index *search.Index, keys []any) er
 // first, or in request's order.
 func (e *Engine) Search(ctx context.Context, index *search.Index, request search.Request) (search.Hits, error) {
 	body := map[string]any{"q": request.Terms}
-	if filter := filters(request.Filters); filter != "" {
+	filter, err := filters(request.Filters)
+	if err != nil {
+		return search.Hits{}, err
+	}
+	if filter != "" {
 		body["filter"] = filter
 	}
 	if len(request.Orders) > 0 {
@@ -416,21 +420,45 @@ func (e *Engine) delete(ctx context.Context, route string) error {
 
 // filters returns the Meilisearch filter expression that keeps the
 // documents passing every filter, or "" without any.
-func filters(filters []search.Filter) string {
+func filters(filters []search.Filter) (string, error) {
 	conditions := make([]string, len(filters))
 	for i, f := range filters {
-		if f.Op == search.In || f.Op == search.NotIn {
-			list := make([]string, len(f.Values))
-			for j, v := range f.Values {
-				list[j] = literal(v)
-			}
-			conditions[i] = fmt.Sprintf("%s %s [%s]", f.Column, strings.ToUpper(f.Op.String()), strings.Join(list, ", "))
-			continue
+		condition, err := filter(f)
+		if err != nil {
+			return "", err
 		}
-		conditions[i] = f.Column + f.Op.String() + literal(f.Value)
+		conditions[i] = condition
 	}
 
-	return strings.Join(conditions, " AND ")
+	return strings.Join(conditions, " AND "), nil
+}
+
+// filter returns the Meilisearch filter expression of f. Documents hold nil
+// as null, which only IS NULL matches, so equal to nil is IS NULL, as in a
+// model query. A list with nil is an error, because a database's IN never
+// matches null.
+func filter(f search.Filter) (string, error) {
+	if f.Op == search.In || f.Op == search.NotIn {
+		list := make([]string, len(f.Values))
+		for i, v := range f.Values {
+			if v == nil {
+				return "", fmt.Errorf("search: Meilisearch can't filter `%s` by a list holding nil, because a database's IN never matches null; leave nil out of the list", f.Column)
+			}
+			list[i] = literal(v)
+		}
+		return fmt.Sprintf("%s %s [%s]", f.Column, strings.ToUpper(f.Op.String()), strings.Join(list, ", ")), nil
+	}
+
+	switch {
+	case f.Value != nil:
+		return f.Column + f.Op.String() + literal(f.Value), nil
+	case f.Op == search.Equal:
+		return f.Column + " IS NULL", nil
+	case f.Op == search.NotEqual:
+		return f.Column + " IS NOT NULL", nil
+	}
+
+	return "", fmt.Errorf("search: Meilisearch can't compare `%s` with nil by %s; filter it with WhereEq or WhereNe", f.Column, f.Op)
 }
 
 // literal returns v, as documents hold it, as a Meilisearch filter value:

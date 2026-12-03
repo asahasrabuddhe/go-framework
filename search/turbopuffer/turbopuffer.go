@@ -45,6 +45,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.laravel.com/config"
@@ -205,7 +206,10 @@ func (e *Engine) Search(ctx context.Context, index *search.Index, request search
 	case request.MinSimilarity != nil:
 		return search.Hits{}, fmt.Errorf("search: Turbopuffer has no similarity cutoff, so a search of namespace %s can't use MinSimilarity; remove MinSimilarity, or use another engine", index.Name)
 	}
-	filter := filters(index, request.Filters)
+	filter, err := filters(index, request.Filters)
+	if err != nil {
+		return search.Hits{}, err
+	}
 
 	// A page past the first maxWindow matches, such as one a reader typed
 	// into the URL, is empty.
@@ -382,8 +386,10 @@ func orderBy(index *search.Index, orders []search.Order) any {
 
 // filters returns the Turbopuffer filter that keeps the documents passing
 // every filter, or nil without any. A filter on the key compares the
-// documents' ids.
-func filters(index *search.Index, filters []search.Filter) any {
+// documents' ids. Eq and NotEq with null match the documents without the
+// attribute, as IS NULL and IS NOT NULL do in a model query. A list with nil
+// is an error, because a database's IN never matches null.
+func filters(index *search.Index, filters []search.Filter) (any, error) {
 	all := make([]any, len(filters))
 	for i, f := range filters {
 		attribute := f.Column
@@ -391,20 +397,26 @@ func filters(index *search.Index, filters []search.Filter) any {
 			attribute = "id"
 		}
 		op := map[search.Op]string{search.Equal: "Eq", search.NotEqual: "NotEq", search.Less: "Lt", search.LessOrEqual: "Lte", search.Greater: "Gt", search.GreaterOrEqual: "Gte", search.In: "In", search.NotIn: "NotIn"}[f.Op]
-		if f.Op == search.In || f.Op == search.NotIn {
+		switch {
+		case f.Op == search.In || f.Op == search.NotIn:
+			if slices.Contains(f.Values, nil) {
+				return nil, fmt.Errorf("search: Turbopuffer can't filter `%s` by a list holding nil, because a database's IN never matches null; leave nil out of the list", f.Column)
+			}
 			all[i] = []any{attribute, op, f.Values}
-		} else {
+		case f.Value == nil && f.Op != search.Equal && f.Op != search.NotEqual:
+			return nil, fmt.Errorf("search: Turbopuffer can't compare `%s` with nil by %s; filter it with WhereEq or WhereNe", f.Column, f.Op)
+		default:
 			all[i] = []any{attribute, op, f.Value}
 		}
 	}
 	switch len(all) {
 	case 0:
-		return nil
+		return nil, nil
 	case 1:
-		return all[0]
+		return all[0], nil
 	}
 
-	return []any{"And", all}
+	return []any{"And", all}, nil
 }
 
 // schema returns the namespace's schema: the type of the id and of each

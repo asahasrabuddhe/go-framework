@@ -328,6 +328,30 @@ func TestMeilisearchWritesTaggedFieldsAndTranslatesSearches(t *testing.T) {
 		t.Errorf("Keys returned %v and %v, want the engine's keys as int64s", keys, err)
 	}
 
+	// Nil compares by IS NULL, as in a model query, which no list or
+	// ordering matches...
+	if _, err := search.Query[post]("carbonara").
+		WhereEq("created_at", (*time.Time)(nil)).
+		WhereNe("slug", nil).
+		Limit(20).
+		Get(ctx); err != nil {
+		t.Fatal(err)
+	}
+	searches = sent(http, "POST /indexes/searchtest_posts/search")
+	assertJSON(t, "the search for nil", searches[len(searches)-1].Body, `{"q":"carbonara","filter":"created_at IS NULL AND slug IS NOT NULL","page":1,"hitsPerPage":20}`)
+	for _, test := range []struct {
+		search *search.Builder[post]
+		want   string
+	}{
+		{search.Query[post]("carbonara").WhereLt("created_at", nil), "search: Meilisearch can't compare `created_at` with nil by <; filter it with WhereEq or WhereNe"},
+		{search.Query[post]("carbonara").WhereIn("user_id", []any{nil, 1}), "search: Meilisearch can't filter `user_id` by a list holding nil, because a database's IN never matches null; leave nil out of the list"},
+		{search.Query[post]("carbonara").WhereNotIn("slug", []any{"a", nil}), "search: Meilisearch can't filter `slug` by a list holding nil, because a database's IN never matches null; leave nil out of the list"},
+	} {
+		if _, err := test.search.Get(ctx); err == nil || err.Error() != test.want {
+			t.Errorf("the search returned %v, want %q", err, test.want)
+		}
+	}
+
 	// The application's options replace Laravel's parameters, filter
 	// included...
 	raw, err := search.Query[post]("carbonara").WhereEq("user_id", 1).Options(map[string]any{"facets": []string{"user_id"}, "filter": "published = true OR user_id = 2"}).Raw(ctx)
@@ -494,6 +518,8 @@ func TestTypesenseCreatesTheCollectionOnTheFirstWriteAndTranslatesSearches(t *te
 		{search.Query[post]("carbonara").OrderBy("id"), "search: Typesense keeps the key of collection searchtest_posts as each document's id, which it can't sort by; sort by a field tagged `sortable`, such as `created_at`"},
 		{search.Query[post]("carbonara").WhereGt("id", 1), "search: Typesense keeps the key of collection searchtest_posts as each document's id, which it compares only as text; filter the key with WhereEq, WhereNe, WhereIn, or WhereNotIn"},
 		{search.Query[post]("carbonara").WhereEq("slug", "a`b"), "search: Typesense can't filter by \"a`b\", because it has no way to escape its backtick"},
+		{search.Query[post]("carbonara").WhereEq("created_at", (*time.Time)(nil)), "search: Typesense has no null to filter by, so it can't compare `created_at` in collection searchtest_posts with nil; filter by a field that holds a value instead, such as a `published` boolean"},
+		{search.Query[post]("carbonara").WhereIn("user_id", []any{nil, 1}), "search: Typesense can't filter `user_id` by a list holding nil, because a database's IN never matches null; leave nil out of the list"},
 	} {
 		if _, err := test.search.Get(ctx); err == nil || err.Error() != test.want {
 			t.Errorf("the search returned %v, want %q", err, test.want)
@@ -640,12 +666,26 @@ func TestTurbopufferRanksByBM25AndCountsTheMatches(t *testing.T) {
 	}{
 		{search.Query[post]("").OrderByDesc("created_at"), `{"rank_by":["created_at","desc"],"limit":1000}`},
 		{search.Query[post](" ").WhereEq("published", true), `{"rank_by":["id","asc"],"limit":1000,"filters":["published","Eq",true]}`},
+		// ...and nil compares by Eq or NotEq null...
+		{search.Query[post]("").WhereEq("created_at", (*time.Time)(nil)).WhereNe("slug", nil), `{"rank_by":["id","asc"],"limit":1000,"filters":["And",[["created_at","Eq",null],["slug","NotEq",null]]]}`},
 	} {
 		if _, err := test.search.Get(ctx); err != nil {
 			t.Fatal(err)
 		}
 		queries = sent(http, "POST /v2/namespaces/searchtest_posts/query")
 		assertJSON(t, "the query without terms", queries[len(queries)-1].Body, test.want)
+	}
+	// ...which no list or ordering matches.
+	for _, test := range []struct {
+		search *search.Builder[post]
+		want   string
+	}{
+		{search.Query[post]("").WhereGe("created_at", nil), "search: Turbopuffer can't compare `created_at` with nil by >=; filter it with WhereEq or WhereNe"},
+		{search.Query[post]("").WhereIn("user_id", []any{nil, 1}), "search: Turbopuffer can't filter `user_id` by a list holding nil, because a database's IN never matches null; leave nil out of the list"},
+	} {
+		if _, err := test.search.Get(ctx); err == nil || err.Error() != test.want {
+			t.Errorf("the search returned %v, want %q", err, test.want)
+		}
 	}
 	if _, err := search.Query[post]("").OrderBy("created_at").OrderBy("id").Get(ctx); err == nil || !strings.Contains(err.Error(), "Turbopuffer orders a search of namespace searchtest_posts by one attribute") {
 		t.Errorf("the search with two orders returned %v", err)

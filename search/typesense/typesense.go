@@ -387,6 +387,9 @@ func filter(index *search.Index, f search.Filter) (string, error) {
 	field, _ := index.Field(column)
 	key := column == index.Key.Column
 	literal := func(v any) (string, error) {
+		if v == nil {
+			return "", fmt.Errorf("search: Typesense has no null to filter by, so it can't compare `%s` in collection %s with nil; filter by a field that holds a value instead, such as a `published` boolean", f.Column, index.Name)
+		}
 		if s, ok := v.(string); ok || key {
 			return quote(cmp.Or(s, text(v)))
 		}
@@ -400,6 +403,9 @@ func filter(index *search.Index, f search.Filter) (string, error) {
 		op := map[search.Op]string{search.In: "=", search.NotIn: "!="}[f.Op]
 		list := make([]string, len(f.Values))
 		for i, v := range f.Values {
+			if v == nil {
+				return "", fmt.Errorf("search: Typesense can't filter `%s` by a list holding nil, because a database's IN never matches null; leave nil out of the list", f.Column)
+			}
 			l, err := literal(v)
 			if err != nil {
 				return "", err
