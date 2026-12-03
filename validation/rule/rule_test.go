@@ -662,6 +662,68 @@ func TestMessagesAndLabelsReplaceTheDefaults(t *testing.T) {
 	}
 }
 
+type labeledProfile struct {
+	Email   string            `json:"email"`
+	Name    string            `json:"name"`
+	Tags    []string          `json:"tags"`
+	Matrix  [][]string        `json:"matrix"`
+	Socials map[string]string `json:"socials"`
+}
+
+func TestRulesLabelLooksUpLabels(t *testing.T) {
+	var p labeledProfile
+	rules := validation.For(&p,
+		rule.Field(&p.Email, rule.Required).Label("email address"),
+		rule.Field(&p.Name, rule.Required),
+		rule.Field(&p.Tags, rule.Each(rule.Required).Label("tag #:position")),
+		rule.Field(&p.Matrix, rule.Each(rule.Each(rule.Required).Label("cell :index"))),
+		rule.Field(&p.Socials, rule.Each(rule.Required).Label("social link")),
+	)
+
+	tests := []struct {
+		path string
+		want string
+		ok   bool
+	}{
+		{"email", "email address", true},
+		{"name", "", false},
+		{"missing", "", false},
+		{"tags", "", false},
+		{"tags.*", "tag #:position", true},
+		{"tags.0", "tag #1", true},
+		{"tags.2", "tag #3", true},
+		{"tags.0.extra", "", false},
+		{"matrix.1.4", "cell 1", true},
+		{"matrix.1", "", false},
+		{"socials.github", "social link", true},
+	}
+	for _, tt := range tests {
+		got, ok := rules.Label(tt.path)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("Label(%q) = %q, %v; want %q, %v", tt.path, got, ok, tt.want, tt.ok)
+		}
+	}
+
+	want := map[string]string{
+		"email":      "email address",
+		"tags.*":     "tag #:position",
+		"matrix.*.*": "cell :index",
+		"socials.*":  "social link",
+	}
+	labels := rules.Labels()
+	if diff := cmp.Diff(want, labels); diff != "" {
+		t.Errorf("Labels() mismatch (-want +got):\n%s", diff)
+	}
+
+	labels["email"] = "changed"
+	if got, _ := rules.Label("email"); got != "email address" {
+		t.Errorf("Label(\"email\") after changing Labels() = %q, want %q", got, "email address")
+	}
+	if got := (validation.Rules{}).Labels(); got != nil {
+		t.Errorf("empty Rules Labels() = %v, want nil", got)
+	}
+}
+
 type importedUser struct {
 	Name  string `json:"name"`
 	Email string `json:"email"`

@@ -1631,6 +1631,14 @@ func (f *StoreArticle) Rules() validation.Rules {
 }
 ```
 
+To show the same names outside error messages, such as in an audit log or a notification about a submitted form, look them up on the form's `Rules`. `Label` returns the label for a field path and reports whether one was set, and `Labels` returns every label by field path:
+
+```go
+label, ok := form.Rules().Label("email") // "email address", true
+```
+
+A label set on `rule.Each` covers every item in the list, so `Label("tags.2")` finds it and fills in `:index` and `:position`. In the map from `Labels`, it is keyed by the list's path followed by `.*`, such as `tags.*`.
+
 Messages may use these placeholders:
 
 | Placeholder | Value |

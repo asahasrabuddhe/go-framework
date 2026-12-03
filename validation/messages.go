@@ -80,6 +80,40 @@ func (r *run) labelOf(path string, segments []string) string {
 	return defaultLabel(path, segments)
 }
 
+// Label returns the label set with Label on the field at path, such as "email"
+// or "tags.2", and reports whether there is one. A label set on
+// [go.laravel.com/validation/rule.Each] covers every item in the list, with
+// :index and :position filled in as in error messages. Labels set in a nested
+// struct's own Rules method belong to that struct's Rules.
+func (r Rules) Label(path string) (string, bool) {
+	segments := strings.Split(path, ".")
+	for _, pattern := range slices.Sorted(maps.Keys(r.labels)) {
+		if !matchesScopedPattern(nil, pattern, segments) {
+			continue
+		}
+
+		values := map[string]string{}
+		for i, p := range strings.Split(pattern, ".") {
+			if index, err := strconv.Atoi(segments[i]); p == "*" && err == nil {
+				values["index"], values["position"] = segments[i], strconv.Itoa(index+1)
+				break
+			}
+		}
+
+		return replace(r.labels[pattern], values), true
+	}
+
+	return "", false
+}
+
+// Labels returns a copy of the labels set with Label, keyed by field path. A
+// label set on [go.laravel.com/validation/rule.Each] is keyed by the list's
+// path followed by ".*", such as "tags.*", and keeps its :index and :position
+// placeholders.
+func (r Rules) Labels() map[string]string {
+	return maps.Clone(r.labels)
+}
+
 func (r *run) invalidMessage(segments []string) (string, bool) {
 	for _, entry := range r.invalidMsgs {
 		if matchesScopedPattern(entry.base, entry.pattern, segments) {
