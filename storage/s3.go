@@ -12,6 +12,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -346,13 +347,22 @@ func (s *s3) write(ctx context.Context, key string, r io.Reader) error {
 		header.Set("Content-Type", kind)
 	}
 
-	part := make([]byte, partSize)
-	n, err := io.ReadFull(r, part)
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		_, err := s.send(ctx, http.MethodPut, key, nil, header, bytes.NewReader(part[:n]), int64(n))
+	// net/http can resend these readers when a kept-alive connection turns
+	// out to be closed, so they go as they are.
+	switch body := r.(type) {
+	case *bytes.Reader, *strings.Reader, *bytes.Buffer:
+		if n := body.(interface{ Len() int }).Len(); n < partSize {
+			_, err := s.send(ctx, http.MethodPut, key, nil, header, body, int64(n))
+			return err
+		}
+	}
+
+	part, err := readPart(r)
+	if err != nil {
 		return err
 	}
-	if err != nil {
+	if len(part) < partSize {
+		_, err := s.send(ctx, http.MethodPut, key, nil, header, bytes.NewReader(part), int64(len(part)))
 		return err
 	}
 
@@ -374,6 +384,39 @@ func (s *s3) write(ctx context.Context, key string, r io.Reader) error {
 	}
 
 	return nil
+}
+
+// readPart reads r until it ends or fills a part. The buffer starts at the
+// size r reports, if any, and otherwise grows with the stream, so a small
+// stream doesn't cost a whole part.
+func readPart(r io.Reader) ([]byte, error) {
+	size := int64(bytes.MinRead)
+	switch r := r.(type) {
+	case interface{ Len() int }:
+		size = int64(r.Len())
+	case interface{ Stat() (fs.FileInfo, error) }:
+		if info, err := r.Stat(); err == nil {
+			size = info.Size()
+		}
+	}
+	// One byte more than the stream holds lets the read see it end
+	// without growing the buffer.
+	part := make([]byte, 0, min(max(size, 0)+1, partSize))
+	for len(part) < partSize {
+		if len(part) == cap(part) {
+			part = slices.Grow(part, min(len(part), partSize-len(part)))
+		}
+		n, err := r.Read(part[len(part):min(cap(part), partSize)])
+		part = part[:len(part)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return part, nil
 }
 
 // upload sends the parts of a multipart upload, starting with first, and

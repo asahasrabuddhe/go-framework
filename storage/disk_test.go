@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -222,6 +223,14 @@ func TestStreamingLargeFiles(t *testing.T) {
 		must(t, err)
 		if !bytes.Equal(rest, contents[9<<20:]) {
 			t.Errorf("read %d bytes after seeking, which don't match the file's last %d", len(rest), len(contents)-9<<20)
+		}
+
+		must(t, disk.WriteStream(ctx, dir+"/unsized.bin", io.MultiReader(bytes.NewReader(contents))))
+		unsized, err := disk.ReadStream(ctx, dir+"/unsized.bin")
+		must(t, err)
+		defer unsized.Close()
+		if got, err := io.ReadAll(unsized); err != nil || !bytes.Equal(got, contents) {
+			t.Errorf("a stream that doesn't report its size read back as %d bytes, %v, want the %d written", len(got), err, len(contents))
 		}
 	})
 }
@@ -924,5 +933,42 @@ func TestS3ReadsChunkedObject(t *testing.T) {
 	must(t, err)
 	if !bytes.Equal(streamed, body) {
 		t.Errorf("ReadStream = %q, want %q", streamed, body)
+	}
+}
+
+// A small write sends what it has, without a buffer the size of a whole
+// part, whether or not the reader says how much it holds.
+func TestS3SmallWritesDontAllocateAPart(t *testing.T) {
+	disk := open(t, map[string]config.Disk{"main": fakeS3(t, "acme")})
+	ctx := t.Context()
+	spool, err := os.CreateTemp(t.TempDir(), "spool")
+	must(t, err)
+	defer spool.Close()
+	_, err = spool.WriteString("hello")
+	must(t, err)
+
+	for name, reader := range map[string]func() io.Reader{
+		"bytes":  func() io.Reader { return bytes.NewReader([]byte("hello")) },
+		"stream": func() io.Reader { return io.MultiReader(strings.NewReader("hello")) },
+		"file": func() io.Reader {
+			_, err := spool.Seek(0, io.SeekStart)
+			must(t, err)
+			return spool
+		},
+	} {
+		const writes = 10
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range writes {
+			must(t, disk.WriteStream(ctx, name+".txt", reader()))
+		}
+		runtime.ReadMemStats(&after)
+
+		if perWrite := (after.TotalAlloc - before.TotalAlloc) / writes; perWrite > 1<<20 {
+			t.Errorf("writing 5 bytes from %s allocated %d KiB a write, want under 1 MiB", name, perWrite>>10)
+		}
+		if got, err := disk.Get(ctx, name+".txt"); err != nil || string(got) != "hello" {
+			t.Errorf("Get(%s.txt) = %q, %v", name, got, err)
+		}
 	}
 }
