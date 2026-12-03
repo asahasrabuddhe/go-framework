@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"go.laravel.com/db"
 )
@@ -187,9 +188,10 @@ func (s *schema) aggregated(name, fn, column string) (*relation, aggregateField)
 	panic(fmt.Sprintf("model: %s has no field for the %s of its %s: add a field tagged model:%q", s.name, fn, name, tag))
 }
 
-// loadAggregate reads the aggregate of every model's related rows in one
-// query, and sets each model's field for it. A model without related rows
-// counts 0, and holds the zero value of another aggregate's field.
+// loadAggregate reads the aggregate of every model's related rows, in one
+// query per keyChunk parents, and sets each model's field for it. A model
+// without related rows counts 0, and holds the zero value of another
+// aggregate's field.
 func (s *schema) loadAggregate(ctx context.Context, models []reflect.Value, a aggregateLoad) error {
 	r, f := s.aggregated(a.relation, a.fn, a.column)
 	related := schemaFor(r.related)
@@ -207,7 +209,8 @@ func (s *schema) loadAggregate(ctx context.Context, models []reflect.Value, a ag
 	}
 
 	values := map[string]reflect.Value{}
-	if keys := keysOf(models, local); len(keys) > 0 {
+	// Each chunk holds different parents, so no group spans two queries.
+	for keys := range slices.Chunk(keysOf(models, local), keyChunk) {
 		expr := "count(*)"
 		if !counts {
 			expr = a.fn + "(" + db.From(ctx).Dialect().Quote(related.column(a.column)) + ")"

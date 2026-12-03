@@ -96,7 +96,22 @@ func Detach[T, K any](ctx context.Context, m *T, relation string, keys ...K) (in
 		return 0, err
 	}
 
-	return rows.WhereIn(join.relatedColumn, resolved).Delete(ctx)
+	return detach(ctx, rows, join.relatedColumn, resolved)
+}
+
+// detach deletes the rows of q whose column is one of keys, in one
+// statement per keyChunk keys, and returns how many it deleted.
+func detach[K any](ctx context.Context, q *db.Query, column string, keys []K) (int64, error) {
+	var deleted int64
+	for chunk := range slices.Chunk(keys, keyChunk) {
+		n, err := q.WhereIn(column, chunk).Delete(ctx)
+		deleted += n
+		if err != nil {
+			return deleted, err
+		}
+	}
+
+	return deleted, nil
 }
 
 // Changes reports which related keys were attached, detached, or updated by
@@ -227,7 +242,7 @@ func relink[T, K any](ctx context.Context, m *T, relation, operation string, cha
 		changes = change(linked)
 
 		if len(changes.Detached) > 0 {
-			if _, err := rows.WhereIn(join.relatedColumn, changes.Detached).Delete(ctx); err != nil {
+			if _, err := detach(ctx, rows, join.relatedColumn, changes.Detached); err != nil {
 				return err
 			}
 		}

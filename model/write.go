@@ -560,15 +560,17 @@ func Destroy[T any, K any](ctx context.Context, keys ...K) (int64, error) {
 
 	var deleted int64
 	err := db.Transaction(ctx, func(ctx context.Context) error {
-		models, err := Query[T]().WhereIn(s.key.Column, keys).Get(ctx)
-		if err != nil {
-			return err
-		}
-		for i := range models {
-			if err := Delete(ctx, &models[i]); err != nil {
+		for chunk := range slices.Chunk(keys, keyChunk) {
+			models, err := Query[T]().WhereIn(s.key.Column, chunk).Get(ctx)
+			if err != nil {
 				return err
 			}
-			deleted++
+			for i := range models {
+				if err := Delete(ctx, &models[i]); err != nil {
+					return err
+				}
+				deleted++
+			}
 		}
 
 		return nil
@@ -742,6 +744,11 @@ func InsertMany[T any](ctx context.Context, models []T) error {
 // maxBindings is the most values InsertMany binds in one statement.
 // SQLite allows 32,766, and PostgreSQL and MySQL 65,535.
 const maxBindings = 30_000
+
+// keyChunk is the most keys a query binds to match rows by key. It leaves
+// room for a one-of-many relationship, which binds the keys twice, and for
+// the bindings of scopes and constraints. Tests lower it to split a few rows.
+var keyChunk = maxBindings / 3
 
 // rowsOf returns the rows that insert the models, with their timestamps
 // set unless they're set, and the columns that every row has. The ID and

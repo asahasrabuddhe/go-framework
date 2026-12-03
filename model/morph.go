@@ -205,13 +205,14 @@ func (s *schema) hasMorphOn(conn *db.DB, q *db.Query, r *relation, exists bool, 
 }
 
 // loadMorph loads r, a morph_to relationship, into models with one query
-// for each model type that their type columns name. A model whose row is
-// gone, or whose columns are null, holds nil.
+// per keyChunk keys of each model type that their type columns name. A
+// model whose row is gone, or whose columns are null, holds nil.
 func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relation, g *group) error {
 	typ, key := s.morphColumns(r)
 	known := morphModels(db.From(ctx), r.related, "loading "+s.name+"'s "+r.name)
 	refs := make([]string, len(models))
 	keys := map[string][]any{}
+	seen := map[string]bool{}
 	for i, m := range models {
 		m.FieldByIndex(r.index).SetZero()
 		name, hasName := keyValue(typ.Value(m))
@@ -224,7 +225,8 @@ func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relat
 			return fmt.Errorf("model: a %s's %s is %q, but no model in laravel.Options.Morphs that implements %s has that morph name", s.name, typ.Column, n, r.related)
 		}
 		refs[i] = n + "\x00" + keyString(id)
-		if !slices.ContainsFunc(keys[n], func(k any) bool { return keyString(k) == keyString(id) }) {
+		if !seen[refs[i]] {
+			seen[refs[i]] = true
 			keys[n] = append(keys[n], id)
 		}
 	}
@@ -235,14 +237,18 @@ func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relat
 			continue
 		}
 		related := schemaFor(m.typ)
-		q := db.Table(related.table).Select(related.table+".*").WhereIn(related.table+"."+related.key.Column, keys[m.name])
-		var nested loading
-		if query := g.queryFor(m.typ); query != nil {
-			q, nested = query(q)
-		}
 		rows := reflect.New(reflect.SliceOf(m.typ)).Elem()
-		if err := q.GetInto(ctx, rows.Addr().Interface()); err != nil {
-			return err
+		var nested loading
+		for keys := range slices.Chunk(keys[m.name], keyChunk) {
+			q := db.Table(related.table).Select(related.table+".*").WhereIn(related.table+"."+related.key.Column, keys)
+			if query := g.queryFor(m.typ); query != nil {
+				q, nested = query(q)
+			}
+			chunk := reflect.New(rows.Type())
+			if err := q.GetInto(ctx, chunk.Interface()); err != nil {
+				return err
+			}
+			rows = reflect.AppendSlice(rows, chunk.Elem())
 		}
 		values := elems(rows)
 		if err := related.load(ctx, values, nested); err != nil {

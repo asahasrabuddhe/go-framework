@@ -253,8 +253,9 @@ func groups(loads []load) []*group {
 	return out
 }
 
-// loadRelation reads the related models of every model in one query, loads
-// their own relationships, and sets each model's field to its matches.
+// loadRelation reads the related models of every model, in one query per
+// keyChunk parents, loads their own relationships, and sets each model's
+// field to its matches.
 func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *group) error {
 	r := s.relation(g.name)
 	if r.kind == morphTo {
@@ -269,7 +270,7 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 	parentField := reflect.StructField{Name: "LaravelParent", Type: reflect.TypeFor[any](), Tag: `db:"laravel_parent"`}
 	rows := reflect.New(reflect.SliceOf(related.rowType(r.related, parentField))).Elem()
 	nested := loading{loads: g.nested}
-	if keys := keysOf(models, local); len(keys) > 0 {
+	for keys := range slices.Chunk(keysOf(models, local), keyChunk) {
 		q := r.rows(s, related, keys).
 			Select(append(r.columns(s, related), k.remote+" as laravel_parent")...).
 			WhereIn(k.remote, keys).
@@ -277,11 +278,13 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 		if g.query != nil {
 			var more loading
 			q, more = g.query(q)
-			nested = loading{slices.Concat(nested.loads, more.loads), more.aggregates}
+			nested = loading{slices.Concat(g.nested, more.loads), more.aggregates}
 		}
-		if err := q.GetInto(ctx, rows.Addr().Interface()); err != nil {
+		chunk := reflect.New(rows.Type())
+		if err := q.GetInto(ctx, chunk.Interface()); err != nil {
 			return err
 		}
+		rows = reflect.AppendSlice(rows, chunk.Elem())
 	}
 
 	found := make([]reflect.Value, rows.Len())

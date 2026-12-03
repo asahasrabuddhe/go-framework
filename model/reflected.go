@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"go.laravel.com/db"
 	"go.laravel.com/internal/hooks"
@@ -36,10 +37,16 @@ func KeyField(t reflect.Type) (reflect.StructField, error) {
 // reflect.Value holding []t in database order and skipping missing keys.
 func FindAll(ctx context.Context, t reflect.Type, keys []any) (reflect.Value, error) {
 	s := schemaFor(t)
-	models := reflect.New(reflect.SliceOf(t))
-	err := db.Table(s.table).Select(s.table+".*").WhereIn(s.table+"."+s.key.Column, keys).GetInto(ctx, models.Interface())
+	models := reflect.New(reflect.SliceOf(t)).Elem()
+	for chunk := range slices.Chunk(keys, keyChunk) {
+		found := reflect.New(models.Type())
+		if err := db.Table(s.table).Select(s.table+".*").WhereIn(s.table+"."+s.key.Column, chunk).GetInto(ctx, found.Interface()); err != nil {
+			return models, err
+		}
+		models = reflect.AppendSlice(models, found.Elem())
+	}
 
-	return models.Elem(), err
+	return models, nil
 }
 
 func init() {

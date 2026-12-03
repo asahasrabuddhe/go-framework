@@ -582,7 +582,7 @@ for _, post := range posts {
 }
 ```
 
-The query for the posts runs first. Then one more query loads the authors of all those posts, and Laravel puts each author in its post's `User` field. To load several relationships, name each one, as in `With("user", "comments")`. Each relationship runs one query, however many posts there are.
+The query for the posts runs first. Then one more query loads the authors of all those posts, and Laravel puts each author in its post's `User` field. To load several relationships, name each one, as in `With("user", "comments")`. Each relationship runs one query for every 10,000 posts, which keeps each query under the number of values that SQLite, PostgreSQL, and MySQL let one query bind.
 
 `With` works with every method that reads models, including `Get`, `First`, `Find`, `Sole`, `ChunkByID`, `LazyByID`, and the [paginators](pagination.md).
 
@@ -738,7 +738,7 @@ func Show(r *web.Request) *web.Response {
 }
 ```
 
-To load relationships into a slice of models, use `model.LoadMany`. Like `With`, it runs one query for each relationship, however many models the slice holds:
+To load relationships into a slice of models, use `model.LoadMany`. Like `With`, it runs one query for each relationship, or one for every 10,000 models in a larger slice:
 
 ```go
 err := model.LoadMany(r, users, "posts", "profile")

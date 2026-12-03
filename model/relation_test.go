@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1287,6 +1288,137 @@ func TestEagerLoadingRunsOneQueryPerRelationship(t *testing.T) {
 	// tags, and their comment counts.
 	if n := queries.Load(); n != 6 {
 		t.Errorf("eager loading ran %d queries for 3 articles, want 6", n)
+	}
+}
+
+func TestReadsByKeyMergeTheirChunks(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		b := related(t, conn)
+		model.SetKeyChunk(t, 2)
+		for _, a := range []Article{
+			{UserID: b.abigail.ID, AuthorEmail: b.abigail.Email, Title: "Guest2", Votes: 30},
+			{UserID: b.nuno.ID, AuthorEmail: b.nuno.Email, Title: "Nuno1", Votes: 1},
+			{UserID: b.nuno.ID, AuthorEmail: b.nuno.Email, Title: "Nuno2", Votes: 40},
+		} {
+			if err := model.Create(ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Taylor and Abigail load in one query, and Nuno in another.
+		users, err := model.Query[User]().
+			With("articles", "latest_article").
+			WithQuery("popular_articles", func(q *model.Builder[Article]) *model.Builder[Article] { return q.Latest("id").Limit(1) }).
+			WithCount("articles").
+			WithSum("articles", "votes").
+			OrderBy("id").
+			Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type loaded struct {
+			Articles []string
+			Latest   string
+			Popular  []string
+			Count    int
+			Votes    int64
+		}
+		got := map[string]loaded{}
+		for _, u := range users {
+			var latest string
+			if u.LatestArticle != nil {
+				latest = u.LatestArticle.Title
+			}
+			titles := slices.Sorted(slices.Values(names(u.Articles, articleTitle)))
+			got[u.Name] = loaded{titles, latest, names(u.PopularArticles, articleTitle), u.ArticlesCount, u.ArticlesVotes}
+		}
+		want := map[string]loaded{
+			"Taylor":  {[]string{"Hello", "Second"}, "Second", []string{"Second"}, 2, 60},
+			"Abigail": {[]string{"Guest", "Guest2"}, "Guest2", []string{"Guest2"}, 2, 35},
+			"Nuno":    {[]string{"Nuno1", "Nuno2"}, "Nuno2", []string{"Nuno2"}, 2, 41},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("users loaded in chunks differ (-want +got):\n%s", diff)
+		}
+
+		users, err = model.Query[User]().
+			WithQuery("articles", func(q *model.Builder[Article]) *model.Builder[Article] { return q.Latest("id").Limit(1) }).
+			OrderBy("id").
+			Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var newest []string
+		for _, u := range users {
+			newest = append(newest, names(u.Articles, articleTitle)...)
+		}
+		if want := []string{"Second", "Guest2", "Nuno2"}; !slices.Equal(newest, want) {
+			t.Errorf("each user's newest article is %v, want %v", newest, want)
+		}
+
+		articles, err := model.Query[Article]().With("user").OrderBy("id").Get(ctx)
+		if err != nil || len(articles) != 6 {
+			t.Fatalf("read %d articles (%v), want 6", len(articles), err)
+		}
+		for _, a := range articles {
+			if a.User == nil || a.User.ID != a.UserID {
+				t.Errorf("%s holds the user %+v, want user %d", a.Title, a.User, a.UserID)
+			}
+		}
+
+		rows, err := model.FindAll(ctx, reflect.TypeFor[User](), []any{b.taylor.ID, b.abigail.ID, b.nuno.ID})
+		if err != nil || rows.Len() != 3 {
+			t.Errorf("FindAll read %d users (%v), want 3", rows.Len(), err)
+		}
+
+		// Hello is tagged go and rust, so php's chunk detaches go and the
+		// next chunk rust.
+		if detached, err := model.Detach(ctx, &b.hello, "tags", b.php.ID, b.golang.ID, b.rust.ID); err != nil || detached != 2 {
+			t.Errorf("Detach deleted %d join rows (%v), want 2", detached, err)
+		}
+		if err := model.Attach(ctx, &b.hello, "tags", b.golang.ID, b.rust.ID, b.php.ID); err != nil {
+			t.Fatal(err)
+		}
+		changes, err := model.Sync(ctx, &b.hello, "tags", []int64{})
+		if err != nil || len(changes.Detached) != 3 {
+			t.Errorf("Sync detached %v (%v), want three tags", changes.Detached, err)
+		}
+		if tags, err := model.Related[Tag](&b.hello, "tags").Get(ctx); err != nil || len(tags) != 0 {
+			t.Errorf("after Sync, Hello has the tags %+v (%v), want none", tags, err)
+		}
+
+		if deleted, err := model.Destroy[User](ctx, b.nuno.ID, -1, b.abigail.ID); err != nil || deleted != 2 {
+			t.Errorf("Destroy deleted %d users (%v), want 2", deleted, err)
+		}
+	})
+}
+
+func TestEagerLoadingPastSQLitesBindingLimit(t *testing.T) {
+	conn, err := db.Open(db.Config{URL: "sqlite::memory:"}, sqlite.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	related(t, conn)
+	ctx := conn.Context(t.Context())
+
+	// SQLite binds at most 32,766 values in one statement, and the three
+	// users related creates make one more.
+	users := make([]User, 32_764)
+	for i := range users {
+		users[i] = User{Name: "u", Email: "u"}
+	}
+	if err := model.InsertMany(ctx, users); err != nil {
+		t.Fatal(err)
+	}
+
+	users, err = model.Query[User]().With("articles").OrderBy("id").Get(ctx)
+	if err != nil {
+		t.Fatalf("eager loading the articles of 32,767 users: %.200v", err)
+	}
+	if len(users) != 32_767 || len(users[0].Articles) != 2 {
+		t.Errorf("read %d users, the first with %d articles, want 32,767 and 2", len(users), len(users[0].Articles))
 	}
 }
 

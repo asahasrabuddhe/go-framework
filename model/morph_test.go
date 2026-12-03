@@ -256,6 +256,31 @@ func TestMorphToLoadsEachTypeWithOneQuery(t *testing.T) {
 	}
 }
 
+func TestMorphToMergesItsChunks(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		conn, b := morphed(t, conn)
+		ctx := conn.Context(t.Context())
+		model.SetKeyChunk(t, 1)
+		err := db.Table("morphtest_remarks").On(conn).Insert(ctx, db.Values{"body": "Last", "commentable_type": "episode", "commentable_id": b.outro.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Intro, Outro, and episode 99 each load in a query of their own.
+		remarks, err := model.Query[Remark]().With("commentable").OrderBy("id").Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parents []string
+		for _, r := range remarks {
+			parents = append(parents, parentOf(r.Commentable))
+		}
+		if want := []string{"episode Intro", "episode Intro", "video Intro clip", "none", "episode Outro"}; !slices.Equal(parents, want) {
+			t.Errorf("the remarks' parents are %v, want %v", parents, want)
+		}
+	})
+}
+
 func TestMorphToAnUnknownTypeIsAnError(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
 		conn, _ = morphed(t, conn)
