@@ -70,6 +70,36 @@ func TestDatesAreTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestZeroDateRoundTrips(t *testing.T) {
+	type invoice struct {
+		DueOn date.Date `json:"due_on"`
+	}
+
+	encoded, err := json.Marshal(invoice{})
+	if err != nil || string(encoded) != `{"due_on":"0000-00-00"}` {
+		t.Fatalf("encoded %s, %v", encoded, err)
+	}
+	got := invoice{DueOn: date.Date{Year: 2026, Month: time.November, Day: 20}}
+	if err := json.Unmarshal(encoded, &got); err != nil || !got.DueOn.IsZero() {
+		t.Errorf("decoded %+v, %v, want the zero date", got, err)
+	}
+
+	value, err := date.Date{}.Value()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanned date.Date
+	if err := scanned.Scan(value); err != nil || !scanned.IsZero() {
+		t.Errorf("scanned %v as %+v, %v, want the zero date", value, scanned, err)
+	}
+
+	for _, bad := range []string{"0000-00-01", "0000-01-00", "2026-00-00"} {
+		if _, err := date.Parse(bad); err == nil {
+			t.Errorf("Parse(%q) accepted it", bad)
+		}
+	}
+}
+
 func TestDatesReadAndWriteDateColumns(t *testing.T) {
 	for _, u := range []struct{ name, url string }{
 		{"sqlite", "sqlite://" + t.TempDir() + "/dates.sqlite"},
@@ -115,6 +145,20 @@ func TestDatesReadAndWriteDateColumns(t *testing.T) {
 			}
 			if len(invoices) != 1 || invoices[0].DueOn != due || invoices[0].PaidOn != nil {
 				t.Errorf("read back %+v, want one invoice due %s and unpaid", invoices, due)
+			}
+
+			// PostgreSQL and strict MySQL refuse the zero date, as MySQL
+			// refuses the zero time.Time. A database that stores it must
+			// give it back.
+			if err := db.Table("datetest_invoices").Insert(ctx, db.Values{"due_on": date.Date{}}); err != nil {
+				return
+			}
+			invoices, err = db.Table("datetest_invoices").Where("due_on", "<>", due).Get[invoiceRow](ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(invoices) != 1 || !invoices[0].DueOn.IsZero() {
+				t.Errorf("read back %+v, want one invoice with the zero date", invoices)
 			}
 		})
 	}

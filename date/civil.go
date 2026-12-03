@@ -128,8 +128,13 @@ func (d Date) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText parses a YYYY-MM-DD date string into d and returns an error if
-// text is not a valid date.
+// text is not a valid date. It reads 0000-00-00, which [Date.MarshalText]
+// writes for the zero Date, as the zero Date.
 func (d *Date) UnmarshalText(text []byte) error {
+	if string(text) == (Date{}).String() {
+		*d = Date{}
+		return nil
+	}
 	parsed, err := Parse(string(text))
 	if err != nil {
 		return err

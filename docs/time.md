@@ -314,7 +314,7 @@ recent, err := model.Query[models.Post]().
 
 By default, Laravel stores times with microsecond precision and truncates outgoing times to that precision before writing them to the database. You may change this with `DB_TIME_PRECISION`. To learn more, check out the database guide's section on [time precision](database.md#time-precision).
 
-A `time.Time` encodes to JSON as RFC 3339 text, such as `"2026-10-05T19:30:00Z"`, so it round-trips through JSON and [Inertia](inertia.md) props. To learn how each database stores dates and times, check out the database guide's section on [dates, times, and decimals](database.md#dates-times-and-decimals).
+A `time.Time` encodes to JSON as RFC 3339 text, such as `"2026-10-05T19:30:00Z"`, so it round-trips through JSON and [Inertia](inertia.md) props. A `date.Date` encodes as text such as `"2026-11-20"`, and the zero `date.Date{}` as `"0000-00-00"`, which decodes back to the zero date, so a queued job or model with an unset date round-trips too. PostgreSQL and strict MySQL refuse to store the zero date, so declare a date that may be unset as a `*date.Date`, which stores NULL. To learn how each database stores dates and times, check out the database guide's section on [dates, times, and decimals](database.md#dates-times-and-decimals).
 
 <a name="testing"></a>
 ## Testing
