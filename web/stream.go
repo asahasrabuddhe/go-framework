@@ -140,12 +140,7 @@ func (f *flusher) Write(p []byte) (int, error) {
 // become an error page, since the status has gone out, so it is reported
 // and the connection is cut.
 func (k *Kernel) produce(w http.ResponseWriter, r *Request, status int, produce func(w *flusher, r *Request) error) {
-	defer func() {
-		if value := recover(); value != nil {
-			k.report(r, recovered(value), 0)
-			panic(http.ErrAbortHandler)
-		}
-	}()
+	defer k.recoverStream(w, r)
 
 	w.WriteHeader(status)
 	out := &flusher{w: w, control: http.NewResponseController(w)}
@@ -153,6 +148,32 @@ func (k *Kernel) produce(w http.ResponseWriter, r *Request, status int, produce 
 
 	err := produce(out, r)
 	if err == nil || errors.Is(err, errClientGone) || r.Context().Err() != nil {
+		return
+	}
+
+	k.report(r, err, 0)
+	panic(http.ErrAbortHandler)
+}
+
+// recoverStream recovers a panic in a body written after the handler
+// returned, which [Handler.Respond] can no longer recover. Before a status
+// has gone out, the panic renders as an error page. After, it is reported
+// and the connection is cut, so the client knows the response is short.
+func (k *Kernel) recoverStream(w http.ResponseWriter, r *Request) {
+	value := recover()
+	if value == nil {
+		return
+	}
+	err := recovered(value)
+
+	if written, ok := w.(*statusWriter); ok && written.status == 0 {
+		header := w.Header()
+		id := header.Get(RequestIDHeader)
+		clear(header)
+		res := k.renderError(r, err, 0)
+		res.Header.Set(RequestIDHeader, id)
+		res.write(w, r)
+
 		return
 	}
 

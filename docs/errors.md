@@ -363,7 +363,7 @@ if err := search.Index(ctx, post); err != nil {
 <a name="panics"></a>
 ### Panics
 
-If a handler or a middleware panics, Laravel recovers the panic, reports a `*web.PanicError` that holds the panic's value and its stack, and renders a `500` response while your application continues serving other requests. Even so, return errors for failures you anticipate and reserve panics for bugs.
+If a handler or a middleware panics, Laravel recovers the panic, reports a `*web.PanicError` that holds the panic's value and its stack, and renders a `500` response while your application continues serving other requests. A [standard handler](handlers.md#standard-handlers) or a [stream](responses.md#streamed-responses) that panics after it has started sending its response can't be given a `500`, so Laravel reports the panic and cuts the connection, and the client sees that the response ended early. Even so, return errors for failures you anticipate and reserve panics for bugs.
 
 > [!WARNING]
 > Laravel doesn't recover a panic in a goroutine that you start yourself, so that panic ends the whole process. Start the work with [`r.Background`](context.md#background-work), which recovers and reports a panic, or recover in the goroutine yourself.

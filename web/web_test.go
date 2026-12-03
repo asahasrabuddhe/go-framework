@@ -1644,6 +1644,52 @@ func TestAJSONStreamThatFailsIsReportedAndCutShort(t *testing.T) {
 	}
 }
 
+func TestAStandardHandlerThatPanicsIsReported(t *testing.T) {
+	k, _ := kernel(web.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		if r.URL.Path == "/partway" {
+			fmt.Fprint(w, "1,Taylor")
+			w.(http.Flusher).Flush()
+		}
+		panic("the export broke")
+	})))
+	reported := make(chan error, 2)
+	k.Errors.Report = func(_ context.Context, err error) { reported <- err }
+	server := httptest.NewServer(k)
+	defer server.Close()
+
+	res, err := http.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusInternalServerError || res.Header.Get("Content-Type") == "text/csv" || res.Header.Get(web.RequestIDHeader) == "" {
+		t.Errorf("got %d %v, want a 500 error page with a request ID", res.StatusCode, res.Header)
+	}
+
+	res, err = http.Get(server.URL + "/partway")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err == nil || string(body) != "1,Taylor" {
+		t.Errorf("read %q with error %v, want 1,Taylor cut short", body, err)
+	}
+
+	for range 2 {
+		var err error
+		select {
+		case err = <-reported:
+		case <-time.After(time.Second):
+			t.Fatal("a panic wasn't reported")
+		}
+		if panicked, ok := errors.AsType[*web.PanicError](err); !ok || panicked.Value != "the export broke" {
+			t.Errorf("reported %v, want the panic", err)
+		}
+	}
+}
+
 func TestStreamsSendTheirBodyAsItIsMade(t *testing.T) {
 	c := client(t, func(r *web.Request) *web.Response {
 		switch r.URL.Path {
