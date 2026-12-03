@@ -107,6 +107,7 @@ func TestInvalidOptionsFailTheRequest(t *testing.T) {
 		"unpaired":          {client.URLParameters("login"), "https://example.com", "names and values in pairs"},
 		"attachment on raw": {client.JSON(1).Attach("f", httpclient.AttachData(nil, "a.txt")), "https://example.com", "files can't be attached to a JSON or raw body"},
 		"file name":         {client.Attach("f", httpclient.AttachData(nil, "a\r\nb")), "https://example.com", "can't hold a line break"},
+		"field name":        {client.Attach("avatar\"\r\nX-Injected: yes\r\nX: \"", httpclient.AttachData(nil, "a.png")), "http://127.0.0.1:1", "field name can't hold a line break"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {

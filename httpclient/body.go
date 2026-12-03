@@ -137,7 +137,11 @@ func (c *Client) multipart() (*outgoing, error) {
 		return nil, errors.New("httpclient: files can't be attached to a JSON or raw body: give the other fields to Form instead")
 	}
 	for _, file := range c.attachments {
-		// A line break in a file name would let it rewrite its part's headers.
+		// A line break in a field or file name would let it rewrite its
+		// part's headers.
+		if strings.ContainsFunc(file.field, unicode.IsControl) {
+			return nil, fmt.Errorf("httpclient: the %q attachment's field name can't hold a line break or another control character", file.field)
+		}
 		if strings.ContainsFunc(file.name, unicode.IsControl) {
 			return nil, fmt.Errorf("httpclient: the file name of the %s attachment can't hold a line break or another control character", file.field)
 		}
