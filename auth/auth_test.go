@@ -755,8 +755,13 @@ func TestEveryRouteFindsUsersWithTheApplicationsUsers(t *testing.T) {
 }
 
 type Admin struct {
-	ID    int64
-	Email string
+	ID       int64
+	Email    string
+	Password string `json:"-"`
+}
+
+func (a Admin) MailAddress() mail.Address {
+	return mail.Address{Email: a.Email}
 }
 
 func TestTwoUsersForOneUserTypeStopTheApplicationFromStarting(t *testing.T) {
@@ -850,6 +855,65 @@ func TestPasswordResetLinksWorkOnce(t *testing.T) {
 		AssertInvalid("email")
 
 	client.Post("/login", url.Values{"email": {"taylor@laravel.com"}, "password": {"new-secret"}}).AssertRedirect("/dashboard")
+}
+
+func TestUsersAndAdminsWithOneIDResetTheirPasswordsApart(t *testing.T) {
+	app := options()
+	app.Migrations = append(app.Migrations, db.Migration{Name: "0002_create_admins_table", Run: func(ctx context.Context) error {
+		return db.From(ctx).Schema().Create(ctx, "admins", func(table *db.Blueprint) {
+			table.ID()
+			table.String("email").Unique()
+			table.String("password")
+		})
+	}})
+	app.Routes.Web = func(route *routing.Router, cfg *config.Config) {
+		routes()(route, cfg)
+		route.Post("/admin/forgot-password", func(r *web.Request) *web.Response {
+			if err := auth.SendResetLink[Admin](r, r.FormValue("email")); err != nil {
+				return web.Fail(err)
+			}
+
+			return web.Back()
+		})
+		route.Post("/admin/reset-password", func(r *web.Request) *web.Response {
+			admin, err := auth.ResetPassword[Admin](r, r.FormValue("email"), r.FormValue("token"), r.FormValue("password"))
+			if err != nil {
+				return web.Fail(err)
+			}
+
+			return web.Text("reset " + admin.Email)
+		})
+	}
+	client := laraveltest.New(t, app, laraveltest.RefreshDatabase)
+	fake := mailtest.New(client)
+	user := createUser(t, client, "Taylor", "taylor@laravel.com", "secret")
+	admin := Admin{Email: "admin@laravel.com", Password: user.Password}
+	if err := model.Create(client.Context(), &admin); err != nil {
+		t.Fatal(err)
+	}
+	if admin.ID != user.ID {
+		t.Fatalf("the admin's ID is %d and the user's %d, want them to match", admin.ID, user.ID)
+	}
+
+	client.Post("/admin/forgot-password", url.Values{"email": {"admin@laravel.com"}})
+	client.Post("/forgot-password", url.Values{"email": {"taylor@laravel.com"}})
+	links := resetLinks(fake)
+	if len(links) != 2 {
+		t.Fatalf("sent %d links, want one to the admin and one to the user", len(links))
+	}
+	tokens := make([]string, len(links))
+	for i, link := range links {
+		parsed, err := url.Parse(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens[i] = strings.TrimPrefix(parsed.Path, "/reset-password/")
+	}
+
+	client.Post("/admin/reset-password", url.Values{"email": {"admin@laravel.com"}, "token": {tokens[0]}, "password": {"admin-secret"}}).
+		AssertOK().AssertSee("reset admin@laravel.com")
+	client.Post("/reset-password", url.Values{"email": {"taylor@laravel.com"}, "token": {tokens[1]}, "password": {"new-secret"}}).
+		AssertOK().AssertSee("reset Taylor")
 }
 
 func TestConcurrentResetsWithOneTokenLetOneWin(t *testing.T) {

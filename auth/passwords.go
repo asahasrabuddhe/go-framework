@@ -7,6 +7,7 @@ import (
 	"go.laravel.com/cache"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/mail"
+	"go.laravel.com/model"
 	"go.laravel.com/urls"
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
@@ -204,8 +205,10 @@ func (a accounts[U]) validReset(ctx context.Context, email, token string) (*U, r
 	return user, entry, nil
 }
 
+// resetKey names the user's type as well as their ID, since the IDs of two
+// user types, such as users and admins, can overlap.
 func resetKey[U any](user *U) string {
-	return "password_reset:web:" + fieldsOf(user).id()
+	return "password_reset:" + model.MorphName[U]() + ":" + fieldsOf(user).id()
 }
 
 func invalidResetError() error {
