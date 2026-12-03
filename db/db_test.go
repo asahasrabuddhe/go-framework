@@ -142,6 +142,19 @@ func TestRawQueriesBindQuestionMarksOnEveryDatabase(t *testing.T) {
 				t.Errorf("jsonb ?? returned %v (%v), want true", has, err)
 			}
 		}
+
+		// Nor is a ? inside a comment, even after an apostrophe.
+		commented := "select title from dbtest_posts -- don't match why?\nwhere votes > ? /* or why? */ and title in (?) order by votes"
+		if titles, err := db.Select[string](ctx, commented, 10, db.In([]string{"Hello", "Draft"})); err != nil || !cmp.Equal(titles, []string{"Hello", "Draft"}) {
+			t.Errorf("a query with comments returned %v (%v), want [Hello Draft]", titles, err)
+		}
+
+		// Nor, on PostgreSQL, inside a dollar-quoted string.
+		if conn.Dialect() == db.Postgres {
+			if text, err := db.SelectOne[string](ctx, "select $$it's why?$$ || ?", "!"); err != nil || text != "it's why?!" {
+				t.Errorf("a dollar-quoted string returned %q (%v), want %q", text, err, "it's why?!")
+			}
+		}
 	})
 }
 

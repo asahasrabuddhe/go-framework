@@ -126,8 +126,8 @@ func expanded(sql string, args []any) Expr {
 }
 
 // expand writes each [Expr] argument's SQL in place of its ? and binds its
-// arguments there, so [In], [Rows], and [Raw] work as raw arguments. Like
-// rebind, it leaves ?? and question marks inside quotes alone.
+// arguments there, so [In], [Rows], and [Raw] work as raw arguments. It
+// finds the same placeholders that rebind numbers, and leaves ?? alone.
 func expand(sql string, args []any) (string, []any, error) {
 	if !hasExpr(args) {
 		return sql, args, nil
@@ -135,36 +135,30 @@ func expand(sql string, args []any) (string, []any, error) {
 
 	var out strings.Builder
 	var bound []any
-	next := 0
-	var quote byte
-	for i := 0; i < len(sql); i++ {
-		c := sql[i]
-		switch {
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '\'' || c == '"' || c == '`':
-			quote = c
-		case c == '?' && i+1 < len(sql) && sql[i+1] == '?':
-			out.WriteString("??")
-			i++
+	next, last := 0, 0
+	for i, double := range questionMarks(sql) {
+		if double {
 			continue
-		case c == '?' && next < len(args):
-			arg := args[next]
-			next++
-			if expr, ok := arg.(Expr); ok {
-				if expr.err != nil {
-					return "", nil, expr.err
-				}
-				out.WriteString(expr.SQL)
-				bound = append(bound, expr.Args...)
-				continue
-			}
-			bound = append(bound, arg)
 		}
-		out.WriteByte(c)
+		if next == len(args) {
+			break
+		}
+		arg := args[next]
+		next++
+		expr, ok := arg.(Expr)
+		if !ok {
+			bound = append(bound, arg)
+			continue
+		}
+		if expr.err != nil {
+			return "", nil, expr.err
+		}
+		out.WriteString(sql[last:i])
+		out.WriteString(expr.SQL)
+		last = i + 1
+		bound = append(bound, expr.Args...)
 	}
+	out.WriteString(sql[last:])
 
 	return out.String(), append(bound, args[next:]...), nil
 }

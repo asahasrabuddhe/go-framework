@@ -1,44 +1,109 @@
 package db
 
 import (
+	"iter"
 	"strconv"
 	"strings"
 )
 
 // rebind rewrites ? placeholders for the dialect: PostgreSQL numbers them
 // $1, $2, and so on. On every dialect, ?? is a literal question mark, such
-// as PostgreSQL's jsonb ? operator. Question marks inside quotes are left
-// alone.
+// as PostgreSQL's jsonb ? operator. Question marks that questionMarks
+// skips, such as those in quotes or comments, are left alone.
 func (d *DB) rebind(query string) string {
 	if !strings.Contains(query, "?") {
 		return query
 	}
 
 	var out strings.Builder
-	n := 0
-	var quote byte
-	for i := 0; i < len(query); i++ {
-		c := query[i]
+	n, last := 0, 0
+	for i, double := range questionMarks(query) {
 		switch {
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '\'' || c == '"' || c == '`':
-			quote = c
-		case c == '?' && i+1 < len(query) && query[i+1] == '?':
-			out.WriteByte('?')
-			i++
-			continue
-		case c == '?' && d.dialect == Postgres:
+		case double:
+			out.WriteString(query[last : i+1])
+			last = i + 2
+		case d.dialect == Postgres:
 			n++
+			out.WriteString(query[last:i])
 			out.WriteString("$" + strconv.Itoa(n))
-			continue
+			last = i + 1
 		}
-		out.WriteByte(c)
 	}
+	out.WriteString(query[last:])
 
 	return out.String()
+}
+
+// questionMarks yields the offset of each ? in sql, and whether it begins a
+// ??, skipping quoted strings and identifiers, -- and /* */ comments, and
+// PostgreSQL's $$ and $tag$ strings. Block comments don't nest, as on MySQL
+// and SQLite, so a PostgreSQL comment nested in another ends early. On
+// MySQL, -- starts a comment only before a space, but -- elsewhere would be
+// a double minus that no one writes.
+func questionMarks(sql string) iter.Seq2[int, bool] {
+	return func(yield func(int, bool) bool) {
+		for i := 0; i < len(sql); i++ {
+			rest := sql[i:]
+			switch {
+			case rest[0] == '\'' || rest[0] == '"' || rest[0] == '`':
+				i = skipPast(sql, i+1, rest[:1])
+			case strings.HasPrefix(rest, "--"):
+				i = skipPast(sql, i+2, "\n")
+			case strings.HasPrefix(rest, "/*"):
+				i = skipPast(sql, i+2, "*/")
+			case rest[0] == '$' && (i == 0 || !identifierByte(sql[i-1])):
+				if tag := dollarTag(rest); tag != "" {
+					i = skipPast(sql, i+len(tag), tag)
+				}
+			case rest[0] == '?':
+				double := strings.HasPrefix(rest, "??")
+				if !yield(i, double) {
+					return
+				}
+				if double {
+					i++
+				}
+			}
+		}
+	}
+}
+
+// skipPast returns the offset of the last byte of the first end in sql from
+// the offset from on, or the end of sql when end isn't there.
+func skipPast(sql string, from int, end string) int {
+	i := strings.Index(sql[from:], end)
+	if i < 0 {
+		return len(sql)
+	}
+
+	return from + i + len(end) - 1
+}
+
+// dollarTag returns the $$ or $tag$ that opens a dollar-quoted string at the
+// start of sql, or "" when there is none. A tag is an identifier, so $1 isn't
+// one.
+func dollarTag(sql string) string {
+	end := strings.IndexByte(sql[1:], '$') + 1
+	if end == 0 {
+		return ""
+	}
+	tag := sql[1:end]
+	if tag != "" && '0' <= tag[0] && tag[0] <= '9' {
+		return ""
+	}
+	for i := range len(tag) {
+		if !identifierByte(tag[i]) {
+			return ""
+		}
+	}
+
+	return sql[:end+1]
+}
+
+// identifierByte reports whether c may appear in an unquoted identifier,
+// after which a $ continues the identifier rather than opening a string.
+func identifierByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
 // Quote quotes a SQL identifier for the dialect, turning "posts.user_id" into

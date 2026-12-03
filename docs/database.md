@@ -217,7 +217,7 @@ func Show(r *web.Request) *web.Response {
 }
 ```
 
-`?` works on every database. On PostgreSQL, Laravel numbers the placeholders `$1`, `$2`, and so on before it sends the query, so that's what you'll see in its errors and your log.
+`?` works on every database. On PostgreSQL, Laravel numbers the placeholders `$1`, `$2`, and so on before it sends the query, so that's what you'll see in its errors and your log. A `?` inside a quoted string, a `--` or `/* */` comment, or a PostgreSQL `$$` string isn't a placeholder, and `??` sends a literal `?`, such as PostgreSQL's jsonb `?` operator.
 
 The first argument is a `context.Context` that carries your application, and `db` finds your database through it. In a handler, pass the request, so the query also stops when [the request ends](context.md#when-a-request-ends). Code below your handlers takes a `context.Context` instead, and runs its queries with it:
 
