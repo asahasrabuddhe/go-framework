@@ -17,6 +17,7 @@ import (
 	"go.laravel.com/config"
 	"go.laravel.com/internal/callsite"
 	"go.laravel.com/internal/dot"
+	"go.laravel.com/internal/errorpage"
 	"go.laravel.com/internal/reason"
 	"go.laravel.com/internal/telemetry"
 	"go.laravel.com/validation"
@@ -480,7 +481,7 @@ func (k *Kernel) errorResponse(r *Request, err error, caller uintptr) *Response 
 	default:
 		message = reason.Page(status, message)
 		if res = k.errorView(r, status, message); res == nil {
-			res = HTML(errorPage(status, message))
+			res = k.builtInErrorPage(r, status, message)
 		}
 	}
 	res.Status = status
@@ -595,6 +596,22 @@ func errorJSON(err error, message string, detail *errorDetail) map[string]any {
 }
 
 var errorTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.Status}} {{.Reason}}</title><style>body{margin:0}{{.Style}}</style></head><body><div class="laravel-error"><div class="center"><strong>{{.Status}}</strong><span>{{.Message}}</span></div></div></body></html>`))
+
+// builtInErrorPage returns the built-in page for status. When a middleware
+// such as Inertia's replaces error pages, the page is built only when the
+// response is finished, so a replaced page costs nothing. An [Errors.Respond]
+// hook may read the body, so it always gets the page.
+func (k *Kernel) builtInErrorPage(r *Request, status int, message string) *Response {
+	if k.Errors.Respond != nil || !errorpage.Replaced(r.Context()) {
+		return HTML(errorPage(status, message))
+	}
+
+	return HTML("").Then(func(_ *Request, res *Response) error {
+		res.Body = []byte(errorPage(status, message))
+
+		return nil
+	})
+}
 
 // errorPage returns the built-in page for status, which shows message.
 func errorPage(status int, message string) string {

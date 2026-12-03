@@ -27,6 +27,7 @@ import (
 
 	"go.laravel.com/config"
 	"go.laravel.com/head"
+	"go.laravel.com/internal/errorpage"
 	"go.laravel.com/internal/reason"
 	"go.laravel.com/session"
 	"go.laravel.com/vite"
@@ -140,7 +141,11 @@ func (m Middleware) Handle(r *web.Request, next web.Next) *web.Response {
 		viewData: map[string]any{},
 	}
 
-	r = r.WithContext(context.WithValue(r.Context(), contextKey{}, st))
+	ctx := context.WithValue(r.Context(), contextKey{}, st)
+	if m.ErrorPage != "" {
+		ctx = errorpage.Replace(ctx)
+	}
+	r = r.WithContext(ctx)
 	res := m.errorPage(r, next(r))
 	vary(res)
 	if isRedirect(res.Status) && r.HasSession() && r.Session().Has(flashKey) {

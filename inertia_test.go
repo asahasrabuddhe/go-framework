@@ -1,16 +1,19 @@
 package laravel_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	laravel "go.laravel.com"
@@ -32,6 +35,7 @@ type inertiaOptions struct {
 	middleware inertia.Middleware
 	routes     func(route *routing.Router, _ *config.Config)
 	errors     web.Errors
+	views      fs.FS
 }
 
 func inertiaApp(t *testing.T, o inertiaOptions) *webtest.Client {
@@ -45,7 +49,7 @@ func inertiaApp(t *testing.T, o inertiaOptions) *webtest.Client {
 
 	return laraveltest.New(t, laravel.Options{
 		Config:    cfg,
-		Views:     testviews.Files,
+		Views:     cmp.Or[fs.FS](o.views, testviews.Files),
 		ViewFuncs: testviews.Funcs,
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			m.Web.Append(o.middleware)
@@ -592,6 +596,66 @@ func TestTheErrorPageKeepsSharedPropsNamedStatusAndMessage(t *testing.T) {
 		AssertProp("status", "The page expired.").
 		AssertProp("message", "Welcome back").
 		AssertProp("error", map[string]any{"status": 404, "message": "Not Found"})
+}
+
+func TestTheBuiltInPageShowsWhenTheErrorPageFails(t *testing.T) {
+	share := func(*web.Request) (inertia.Props, error) {
+		return inertia.Props{"auth": inertia.Func(func(context.Context) (any, error) {
+			return nil, errors.New("the session store is down")
+		})}, nil
+	}
+	client := inertiaApp(t, inertiaOptions{
+		cfg:        func(cfg *config.Config) { cfg.App.Debug = false },
+		middleware: inertia.Middleware{ErrorPage: "Error", Share: share},
+		routes: func(route *routing.Router, _ *config.Config) {
+			route.Fallback(func(*web.Request) *web.Response { return web.Abort(http.StatusNotFound) })
+		},
+		views: withoutErrorViews(t),
+	})
+
+	client.Get("/nowhere").AssertNotFound().AssertSee("<title>404 Not Found</title>").AssertDontSee("data-page")
+}
+
+func TestErrorsRespondSeesTheBuiltInPage(t *testing.T) {
+	var body string
+	client := inertiaApp(t, inertiaOptions{
+		middleware: inertia.Middleware{ErrorPage: "Error"},
+		routes: func(route *routing.Router, _ *config.Config) {
+			route.Fallback(func(*web.Request) *web.Response { return web.Abort(http.StatusNotFound) })
+		},
+		errors: web.Errors{Respond: func(_ *web.Request, res *web.Response, _ error) *web.Response {
+			body = string(res.Body)
+
+			return nil
+		}},
+		views: withoutErrorViews(t),
+	})
+
+	client.Get("/nowhere").AssertNotFound().AssertInertia("Error")
+
+	if !strings.Contains(body, "<title>404 Not Found</title>") {
+		t.Errorf("Errors.Respond saw body %q, want the built-in 404 page", body)
+	}
+}
+
+// withoutErrorViews returns the test views without errors/, so errors render
+// Laravel's built-in page.
+func withoutErrorViews(t *testing.T) fs.FS {
+	views := fstest.MapFS{}
+	err := fs.WalkDir(testviews.Files, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || strings.HasPrefix(path, "errors/") {
+			return err
+		}
+		data, err := fs.ReadFile(testviews.Files, path)
+		views[path] = &fstest.MapFile{Data: data}
+
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return views
 }
 
 type cardDeclined struct{ code string }
