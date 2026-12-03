@@ -436,7 +436,19 @@ Reusable components often need to accept extra HTML attributes, such as a class 
 <button class="btn mr-2" data-order="42" disabled type="submit">Ship order</button>
 ```
 
-`merge` escapes each attribute's value as `{{...}}` would in that attribute. A URL attribute such as `href` or `src` accepts only `http`, `https`, `mailto`, and relative URLs, so `javascript:alert(1)` renders as `#ZgotmplZ`. An event handler such as `onclick` writes a string as a quoted JavaScript string, never as code, and a `style` declaration that could break out of its value, such as one with `url(...)`, renders as `ZgotmplZ`. To write a URL, script, or style you trust as it is, pass a `template.URL`, `template.JS`, or `template.CSS` from your handler. A value of `true` writes the bare name, as in `disabled`, and `false` leaves the attribute out. An attribute name with a space, quote, `=`, `<`, `>`, or `/` fails the render.
+Boolean attributes like `disabled` render without a value when `true` and are omitted when `false`.
+
+`merge` escapes every attribute value using Go's `html/template` rules for that attribute. If you need to pass a trusted URL, script, or style through `merge`, wrap it in `template.URL`, `template.JS`, or `template.CSS` in your handler:
+
+```go
+return web.View("orders.show", map[string]any{
+	"PhoneURL": template.URL("tel:+15550100"),
+})
+```
+
+```html
+{{template "components.link" (dict "Label" "Call support" "Attrs" (dict "href" .PhoneURL))}}
+```
 
 <a name="laravels-helpers"></a>
 ## Laravel's helpers
