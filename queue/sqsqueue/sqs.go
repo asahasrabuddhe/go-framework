@@ -396,21 +396,21 @@ func (d *Driver) receive(ctx context.Context, name string) (*job, error) {
 			return nil, nil
 		}
 		m := got.Messages[0]
+		// SQS has counted the receive, so the worker stopping doesn't drop
+		// the message here, and a hop doesn't send a copy and keep it.
+		held := context.WithoutCancel(ctx)
 		received, _ := strconv.Atoi(m.Attributes["ApproximateReceiveCount"])
-		o, err := d.open(ctx, m.Body, received)
+		o, err := d.open(held, m.Body, received)
 		if err != nil {
 			return nil, err
 		}
 		if o.early == nil {
 			return &job{driver: d, url: url, receipt: m.ReceiptHandle, queue: name, payload: o.payload, attempts: o.attempts, received: time.Now()}, nil
 		}
-		// The hop finishes when the worker stops, so it doesn't send a copy
-		// and keep the message.
-		hop := context.WithoutCancel(ctx)
-		if err := d.send(hop, url, *o.early, o.wait, ""); err != nil {
+		if err := d.send(held, url, *o.early, o.wait, ""); err != nil {
 			return nil, err
 		}
-		if _, err := d.remove(hop, url, m.ReceiptHandle); err != nil {
+		if _, err := d.remove(held, url, m.ReceiptHandle); err != nil {
 			return nil, err
 		}
 	}

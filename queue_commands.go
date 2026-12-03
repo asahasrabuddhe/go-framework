@@ -146,7 +146,9 @@ loop:
 			job, err = worker.Reserve(ctx, unpaused)
 		}
 		switch {
-		case ctx.Err() != nil:
+		// A job reserved as the worker was told to stop already has an
+		// attempt counted, so it runs like the jobs in flight.
+		case ctx.Err() != nil && job == nil:
 			<-slots
 		case err != nil:
 			<-slots

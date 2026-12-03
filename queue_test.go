@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"path/filepath"
 	"slices"
@@ -1007,6 +1008,84 @@ func TestARestartSignalStopsTheWorker(t *testing.T) {
 			result.AssertSuccessful().AssertErrorOutputContains("Restart signal received.")
 		case <-time.After(5 * time.Second):
 			t.Fatal("the worker didn't stop after queue:restart")
+		}
+	})
+}
+
+// stoppingDriver stops the worker as it hands out a job, as when SIGTERM
+// arrives while Reserve waits on the backend.
+type stoppingDriver struct {
+	queue.Driver
+	stop context.CancelFunc
+}
+
+func (d stoppingDriver) Reserve(ctx context.Context, queues []string) (queue.Reserved, error) {
+	job, err := d.Driver.Reserve(ctx, queues)
+	if job != nil {
+		d.stop()
+	}
+
+	return job, err
+}
+
+func TestAWorkerToldToStopAsItReservesAJobRunsTheJob(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		useQueueTables(t, cfg, conn)
+		ctx, stop := context.WithCancel(t.Context())
+		options := queueOptions(cfg)
+		options.QueueConnections = map[string]queue.Connection{
+			"stopping": {Driver: stoppingDriver{Driver: queue.NewDatabaseDriver(conn, "apptest_jobs"), stop: stop}, Queue: "default"},
+		}
+		app, err := laravel.New(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := noteKey(t)
+		if _, err := queue.Dispatch(app.Context(t.Context()), noteJob{Key: key, Note: "ran"}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "queue:work", "stopping", "--sleep=0"); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := noted(key); !slices.Equal(got, []string{"ran"}) {
+			t.Errorf("noted %q, want the job the worker reserved as it stopped to run", got)
+		}
+		jobs, err := db.Table("apptest_jobs").On(conn).Count(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if jobs != 0 {
+			t.Errorf("%d jobs are left on the queue, want the job deleted once it ran", jobs)
+		}
+	})
+}
+
+func TestTheDatabaseDriverReturnsAJobItClaimedAsTheWorkerStopped(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		createQueueTables(t, conn)
+		ctx, stop := context.WithCancel(t.Context())
+		claiming, err := db.Open(db.Config{URL: cfg.Database.URL, Listener: func(_ context.Context, q db.ExecutedQuery) {
+			if strings.HasPrefix(strings.ToLower(q.SQL), "update") {
+				stop()
+			}
+		}}, databaseDrivers...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = claiming.Close() })
+		driver := queue.NewDatabaseDriver(claiming, "apptest_jobs")
+		if err := driver.Push(t.Context(), "default", []byte(`{}`), 0); err != nil {
+			t.Fatal(err)
+		}
+
+		job, err := driver.Reserve(ctx, []string{"default"})
+		if err != nil || job == nil {
+			t.Fatalf("Reserve returned %v, %v, want the job it claimed", job, err)
+		}
+		if job.Attempts() != 1 {
+			t.Errorf("Attempts() = %d, want 1", job.Attempts())
 		}
 	})
 }

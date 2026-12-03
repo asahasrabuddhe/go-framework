@@ -118,7 +118,9 @@ func (d *DatabaseDriver) claim(ctx context.Context, id int64, attempts int, now 
 		Queue   string
 		Payload string
 	}
-	rows, err := d.attempt(id, attempts+1).Select("queue", "payload").Get[claimedRow](ctx)
+	// The claim has counted an attempt, so read it back even if the worker
+	// is stopping, or the job sits out its Lease with that attempt spent.
+	rows, err := d.attempt(id, attempts+1).Select("queue", "payload").Get[claimedRow](context.WithoutCancel(ctx))
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
