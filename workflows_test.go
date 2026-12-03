@@ -620,6 +620,36 @@ func TestADelayedStartWaitsForRecover(t *testing.T) {
 	}
 }
 
+func TestRecoverLeavesARunWhoseWakeUpIsDueToTheQueue(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		useQueueTables(t, cfg, conn)
+		stores := map[string]laravel.Options{
+			"memory":   {Config: cfg, Drivers: databaseDrivers, Workflows: []any{signupFlow{}}},
+			"database": databaseWorkflows(t, cfg, conn, signupFlow{}),
+		}
+		for name, options := range stores {
+			t.Run(name, func(t *testing.T) {
+				if _, err := db.Table("apptest_jobs").On(conn.Writer()).Delete(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				client := laraveltest.New(t, options)
+				if _, err := workflow.Delay(time.Hour).Start(client.Context(), signupFlow{}); err != nil {
+					t.Fatal(err)
+				}
+				client.AssertDatabaseCount("apptest_jobs", 1)
+
+				client.Travel(time.Hour + time.Minute)
+				client.Command("workflow:recover").AssertSuccessful().AssertErrorOutputContains("No overdue workflow runs found.")
+				client.AssertDatabaseCount("apptest_jobs", 1)
+
+				client.Travel(5 * time.Minute)
+				client.Command("workflow:recover").AssertSuccessful().AssertErrorOutputContains("1 workflow run woken.")
+				client.AssertDatabaseCount("apptest_jobs", 2)
+			})
+		}
+	})
+}
+
 func TestAResumeURLResumesItsRunOnce(t *testing.T) {
 	client := workflowClient(t, approvalFlow{})
 	ctx := client.Context()

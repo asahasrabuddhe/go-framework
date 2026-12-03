@@ -29,6 +29,10 @@ const (
 	// heldRetry is how long a wake-up waits before it tries again when
 	// another advance holds the run.
 	heldRetry = 10 * time.Second
+	// recoverAfter is how long Recover leaves a run whose wake-up came due
+	// to the queue, so a wake-up still waiting for a worker isn't queued
+	// twice.
+	recoverAfter = 5 * time.Minute
 )
 
 // An advanced is how one advance of a run ended.
@@ -307,18 +311,40 @@ func (w *Workflows) Retry(ctx context.Context, id RunID) (bool, error) {
 // Recover enqueues an advance job for every overdue run whose sleep, timeout,
 // retry, resume, or expired lease was missed, such as after a worker crash or
 // cleared queue. It returns the number of runs scheduled.
+//
+// A run whose wake-up came due within the last five minutes on a connection
+// that delays jobs is left alone, since its wake-up is likely still queued.
 func (w *Workflows) Recover(ctx context.Context) (int, error) {
-	overdue, err := w.store.Overdue(ctx, scope.Now(ctx))
+	now := scope.Now(ctx)
+	overdue, err := w.store.Overdue(ctx, now)
 	if err != nil {
 		return 0, err
 	}
+	woken := 0
 	for _, run := range overdue {
+		if run.wakeUpQueued(ctx, now) {
+			continue
+		}
 		if err := w.schedule(ctx, run.ID, run.Connection, run.Queue, time.Time{}); err != nil {
 			return 0, err
 		}
+		woken++
 	}
 
-	return len(overdue), nil
+	return woken, nil
+}
+
+// wakeUpQueued reports whether the run's wake-up came due so recently that
+// its queued job may only be waiting for a worker.
+func (r RunRecord) wakeUpQueued(ctx context.Context, now time.Time) bool {
+	switch {
+	case r.Status != Pending && r.Status != Waiting:
+		return false
+	case r.WakeAt.After(now) || !r.WakeAt.After(now.Add(-recoverAfter)):
+		return false
+	}
+
+	return queue.From(ctx).Delays(r.Connection)
 }
 
 // schedule queues an advance of the run, at at, or straight away when at

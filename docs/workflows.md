@@ -1000,7 +1000,7 @@ if user.OnboardingRunID != nil {
 | `workflow:show ID` | Shows a run's input, status, attributes, and output or error, and each step's tries, time, and error. |
 | `workflow:retry ID` | Continues a failed run from the step that failed. The steps before it keep their results, and the failed step gets its tries back. |
 | `workflow:cancel ID` | Cancels unfinished runs. Pass `--reason` to say why. |
-| `workflow:recover` | Queues runs whose sleep, timeout, retry, or resume is due but have no wake-up queued. |
+| `workflow:recover` | Queues a wake-up for runs whose sleep, timeout, retry, or resume is overdue, and for runs whose advance stopped holding its lease. |
 | `workflow:prune` | Deletes runs that finished more than 24 hours ago, with their steps and resume values. Change the age with `--hours 72`. |
 
 Pass `--json` to `workflow:list` or `workflow:show` to print one line of JSON, for scripts and dashboards.
@@ -1019,6 +1019,8 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 	s.Command("workflow:prune").Daily()
 }
 ```
+
+`workflow:recover` can't see which jobs are on the queue, so it leaves a run alone for five minutes after its wake-up comes due, giving the queued wake-up time to reach a worker. On a connection that runs jobs as they're dispatched, such as `sync`, no wake-up is queued, so it wakes the run as soon as it's due. When your workers fall more than five minutes behind, it may still queue a second wake-up for a run. The run's lease keeps the two from advancing it at once, so the extra job only costs a little work.
 
 <a name="events"></a>
 ## Events
