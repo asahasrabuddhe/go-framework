@@ -113,7 +113,7 @@ func (p PasswordRule) Message(text string) PasswordRule {
 // default password rule from ctx when p is [Password].
 func (p PasswordRule) Validate(ctx context.Context, f validation.Field) error {
 	effective := p.resolve(ctx)
-	text, ok := f.Value.(string)
+	text, ok := stringValue(f.Value)
 	if !ok {
 		return &validation.Failure{Rule: "string", Message: effective.message}
 	}

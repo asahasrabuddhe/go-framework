@@ -100,4 +100,28 @@ func TestPasswordRule(t *testing.T) {
 			t.Errorf("blank password failed without Required: %v", got)
 		}
 	})
+
+	t.Run("named string types are checked as text", func(t *testing.T) {
+		type Secret string
+		type form struct {
+			Secret Secret `json:"secret"`
+		}
+		for password, want := range map[Secret][]string{
+			"goodpassword": nil,
+			"short":        {"The secret field must be at least 8 characters."},
+		} {
+			f := form{Secret: password}
+			errs, err := validation.Validate(t.Context(), &f, rule.Field(&f.Secret, rule.Password))
+			if err != nil {
+				t.Fatalf("Validate(%q) failed: %v", password, err)
+			}
+			var got []string
+			for _, field := range errs {
+				got = append(got, field.Messages...)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("Validate(%q) errors differ (-want +got):\n%s", password, diff)
+			}
+		}
+	})
 }
