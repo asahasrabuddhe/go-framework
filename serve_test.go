@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +29,31 @@ func TestServeRefusesAKeyThatIsntValid(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "Server running") {
 		t.Errorf("serve started with a key that isn't valid:\n%s", out.String())
+	}
+}
+
+func TestServeStopsItsTicksWhenTheServerFails(t *testing.T) {
+	app := application(t, t.TempDir(), func(cfg *config.Config) { cfg.Server.ShutdownTimeout = time.Second })
+	var runs atomic.Int64
+	app.ticks = []Tick{{Name: "count", Every: 5 * time.Millisecond, Immediately: true, Run: func(context.Context) error {
+		runs.Add(1)
+		return nil
+	}}}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Close()
+
+	var out bytes.Buffer
+	if err := app.serveOn(t.Context(), listener, console.New(nil, &out, &out)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("serveOn returned %v, want the listener's error", err)
+	}
+
+	ran := runs.Load()
+	time.Sleep(50 * time.Millisecond)
+	if more := runs.Load() - ran; more > 0 {
+		t.Errorf("the tick ran %d more times after serveOn returned", more)
 	}
 }
 

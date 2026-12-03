@@ -36,14 +36,15 @@ import (
 // receives SIGINT or SIGTERM, then waits up to SERVER_SHUTDOWN_TIMEOUT for
 // in-flight requests, background work, and shutdown ticks to finish. It
 // returns an error before listening if APP_KEY is set to an invalid value or
-// if binding addr fails. Unlike [App.Run], Serve does not set the default
+// if binding addr fails. If the server fails once it's listening, Serve
+// shuts down the same way and returns the failure. Unlike [App.Run], Serve does not set the default
 // logger or export .env variables into the process environment.
 func (a *App) Serve(ctx context.Context, addr string) error {
 	return a.serve(ctx, addr, console.New(nil, os.Stdout, os.Stderr))
 }
 
-// serve answers requests at addr until ctx is done or the process gets
-// SIGINT or SIGTERM, and runs the application's ticks meanwhile. It then
+// serve answers requests at addr until ctx is done, the process gets
+// SIGINT or SIGTERM, or the server fails, and runs the application's ticks meanwhile. It then
 // stops accepting connections and starting ticks, and gives the requests,
 // ticks, and background work in progress the shutdown timeout to finish.
 // The ticks that run on shutdown then run once more within what's left of
@@ -67,6 +68,11 @@ func (a *App) serve(ctx context.Context, addr string, c *console.Console) error 
 		listener = netutil.LimitListener(listener, maxConns)
 	}
 
+	return a.serveOn(ctx, listener, c)
+}
+
+// serveOn is serve on a listener that's already open.
+func (a *App) serveOn(ctx context.Context, listener net.Listener, c *console.Console) error {
 	ctx, release := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer release()
 
@@ -90,9 +96,9 @@ func (a *App) serve(ctx context.Context, addr string, c *console.Console) error 
 
 	c.Infof("Server running at `http://%s`. Press Ctrl+C to stop.", listener.Addr())
 
+	var failed error
 	select {
-	case err := <-served:
-		return err
+	case failed = <-served:
 	case <-ctx.Done():
 	}
 
@@ -129,5 +135,5 @@ func (a *App) serve(ctx context.Context, addr string, c *console.Console) error 
 		c.Warnf("Stopped with work still in progress after %s.", timeout)
 	}
 
-	return nil
+	return failed
 }

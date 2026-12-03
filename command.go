@@ -88,7 +88,9 @@ func (a *App) Run(ctx context.Context) error {
 // Call runs a command with explicit arguments (such as "migrate", "--force")
 // using c for console I/O and returns the command's error. When args is empty,
 // Call runs serve just as [App.Run] does. Unlike [App.Run], Call does not
-// install signal handlers, so the command stops only when ctx is canceled.
+// install signal handlers for the command, so it stops only when ctx is
+// canceled. Serve is the exception: like [App.Serve], it always stops on
+// SIGINT or SIGTERM.
 func (a *App) Call(ctx context.Context, c *console.Console, args ...string) error {
 	return a.call(ctx, filepath.Base(os.Args[0]), args, c, false)
 }
