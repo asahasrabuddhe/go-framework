@@ -48,6 +48,13 @@ type HandleCORS struct {
 	MaxAge time.Duration
 	// AllowCredentials permits cross-origin requests to include cookies and
 	// HTTP authentication credentials.
+	//
+	// When every origin is allowed, because AllowedOrigins and
+	// AllowedOriginPatterns are empty or AllowedOrigins contains "*",
+	// AllowCredentials echoes back whichever origin asks, as Laravel's PHP
+	// middleware does. Any website may then send requests with the visitor's
+	// cookies and read the responses. List the origins you trust when you
+	// allow credentials.
 	AllowCredentials bool
 }
 

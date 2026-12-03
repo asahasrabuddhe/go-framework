@@ -831,7 +831,7 @@ m.Replace(middleware.HandleCORS{
 })
 ```
 
-If you set `AllowCredentials`, also list the origins you trust in `AllowedOrigins` or `AllowedOriginPatterns`. Otherwise, any site may call your application as the signed-in visitor.
+If you set `AllowCredentials`, also list the origins you trust in `AllowedOrigins` or `AllowedOriginPatterns`. With no origins listed, or with `*` in `AllowedOrigins`, `HandleCORS` allows credentials from whichever origin asks, as Laravel's PHP middleware does. Any site may then call your application with the signed-in visitor's cookies and read what it returns.
 
 <a name="the-health-route"></a>
 ## The health route
