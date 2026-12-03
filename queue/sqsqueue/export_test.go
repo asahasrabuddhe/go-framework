@@ -1,8 +1,17 @@
 package sqsqueue
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
-// CreateQueue creates the queue named name, for tests against an emulator.
+// CreateQueue creates the queue named name, a FIFO queue if name ends in
+// .fifo, for tests against an emulator.
 func (d *Driver) CreateQueue(ctx context.Context, name string) error {
-	return d.call(ctx, "CreateQueue", map[string]any{"QueueName": name}, nil)
+	in := map[string]any{"QueueName": name}
+	if strings.HasSuffix(name, ".fifo") {
+		in["Attributes"] = map[string]string{"FifoQueue": "true"}
+	}
+
+	return d.call(ctx, "CreateQueue", in, nil)
 }

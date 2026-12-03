@@ -841,6 +841,56 @@ func TestAJobRetriesThenFailsForGoodAndQueueRetryRunsItAgain(t *testing.T) {
 	})
 }
 
+// workedOnPush is a database driver that has a worker run each job it
+// pushes before Push returns, as a busy worker may.
+type workedOnPush struct {
+	*queue.DatabaseDriver
+	client *laraveltest.Client
+}
+
+func (d *workedOnPush) Push(ctx context.Context, name string, payload []byte, delay time.Duration) error {
+	if err := d.DatabaseDriver.Push(ctx, name, payload, delay); err != nil {
+		return err
+	}
+	d.client.Command("queue:work --stop-when-empty").AssertSuccessful()
+
+	return nil
+}
+
+func TestRetryKeepsAFailureRecordedBeforeItReturns(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		useQueueTables(t, cfg, conn)
+		busy := &workedOnPush{DatabaseDriver: queue.NewDatabaseDriver(conn, "apptest_jobs")}
+		options := queueOptions(cfg)
+		options.QueueConnections = map[string]queue.Connection{"busy": {Driver: busy}}
+		client := laraveltest.New(t, options)
+		busy.client = client
+		ctx, key := client.Context(), noteKey(t)
+
+		id, err := queue.Dispatch(ctx, triedJob{Key: key, Tries: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+		failed := queue.From(ctx).Failed()
+		job, ok, err := failed.Find(ctx, id)
+		if err != nil || !ok {
+			t.Fatalf("Find returned %t, %v, want the failed job", ok, err)
+		}
+
+		job.Connection = "busy"
+		if err := queue.Retry(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if got := noted(key); !slices.Equal(got, []string{"ran", "ran"}) {
+			t.Errorf("noted %q, want the job to run again before Retry returned", got)
+		}
+		if _, ok, err := failed.Find(ctx, id); err != nil || !ok {
+			t.Errorf("Find returned %t, %v after the retry failed again, want its new failure kept", ok, err)
+		}
+	})
+}
+
 func TestEachJobRunsWithItsOwnValuesOptions(t *testing.T) {
 	eachQueueDatabase(t, func(t *testing.T, client *laraveltest.Client, conn *db.DB) {
 		key := noteKey(t)

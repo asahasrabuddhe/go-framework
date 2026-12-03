@@ -44,6 +44,10 @@ type FailedJob struct {
 	Error string
 	// FailedAt is the time the failure was recorded.
 	FailedAt time.Time
+
+	// row is the failure's row in [FailedJobs], or 0 for a failure kept
+	// elsewhere.
+	row int64
 }
 
 // Name returns the registered job name decoded from j.Payload, or an empty
@@ -58,6 +62,7 @@ func (j FailedJob) Name() string {
 }
 
 type failedRow struct {
+	ID         int64
 	JobID      string
 	Connection string
 	Queue      string
@@ -67,10 +72,10 @@ type failedRow struct {
 }
 
 func (r failedRow) job() FailedJob {
-	return FailedJob{ID: JobID(r.JobID), Connection: r.Connection, Queue: r.Queue, Payload: []byte(r.Payload), Error: r.Error, FailedAt: r.FailedAt}
+	return FailedJob{ID: JobID(r.JobID), Connection: r.Connection, Queue: r.Queue, Payload: []byte(r.Payload), Error: r.Error, FailedAt: r.FailedAt, row: r.ID}
 }
 
-var failedColumns = []string{"job_id", "connection", "queue", "payload", "error", "failed_at"}
+var failedColumns = []string{"id", "job_id", "connection", "queue", "payload", "error", "failed_at"}
 
 func (f *FailedJobs) record(ctx context.Context, job FailedJob) error {
 	if _, err := f.Forget(ctx, job.ID); err != nil {
@@ -120,6 +125,18 @@ func (f *FailedJobs) Forget(ctx context.Context, id JobID) (bool, error) {
 	return deleted > 0, err
 }
 
+// forget deletes job's own row, and not a failure that a worker recorded
+// for the job after it was retried.
+func (f *FailedJobs) forget(ctx context.Context, job FailedJob) error {
+	q := db.Table(f.table).On(f.conn).Where("job_id", "=", string(job.ID))
+	if job.row != 0 {
+		q = q.Where("id", "=", job.row)
+	}
+	_, err := q.Delete(ctx)
+
+	return err
+}
+
 // Flush deletes failed jobs recorded before the given time, or all failed jobs
 // if before is the zero [time.Time], and returns the number of deleted rows.
 func (f *FailedJobs) Flush(ctx context.Context, before time.Time) (int64, error) {
@@ -133,7 +150,9 @@ func (f *FailedJobs) Flush(ctx context.Context, before time.Time) (int64, error)
 }
 
 // Retry pushes job back onto its original connection and queue with a fresh
-// dispatch timestamp and removes it from [FailedJobs]. It returns an error if
+// dispatch timestamp and SQS deduplication ID, and removes it from
+// [FailedJobs]. A failure the worker records for the retried job stays in
+// [FailedJobs], even one recorded before Retry returns. It returns an error if
 // the original connection is no longer configured or the payload cannot be
 // decoded.
 func (q *Queue) Retry(ctx context.Context, job FailedJob) error {
@@ -146,6 +165,9 @@ func (q *Queue) Retry(ctx context.Context, job FailedJob) error {
 		return err
 	}
 	p.DispatchedAt = scope.Now(ctx).Unix()
+	// A FIFO queue would drop the retry as a repeat of the first dispatch
+	// if it kept that dispatch's deduplication ID, so it gets a new one.
+	p.DeduplicationID = ""
 	data, err := p.encode()
 	if err != nil {
 		return err
@@ -159,7 +181,7 @@ func (q *Queue) Retry(ctx context.Context, job FailedJob) error {
 		return err
 	}
 	if failed := q.shared.cfg.Failed; failed != nil {
-		_, err = failed.Forget(ctx, job.ID)
+		err = failed.forget(ctx, job)
 	}
 
 	return err

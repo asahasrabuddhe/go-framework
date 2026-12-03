@@ -155,6 +155,54 @@ func emulatorConfig(t *testing.T, connection string) *config.Config {
 	return cfg
 }
 
+// keepFailedJobs gives cfg a database with a failed_jobs table.
+func keepFailedJobs(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	cfg.Database.URL = "sqlite://" + filepath.Join(t.TempDir(), "database.sqlite")
+	conn, err := db.Open(db.Config{URL: cfg.Database.URL}, sqlite.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = conn.Schema().Create(t.Context(), "failed_jobs", func(table *db.Blueprint) {
+		table.ID()
+		table.String("job_id").Unique()
+		table.String("connection")
+		table.String("queue")
+		table.LongText("payload")
+		table.LongText("error")
+		table.Timestamp("failed_at")
+	})
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestARetriedJobReachesAFIFOQueueWithinItsDeduplicationWindow(t *testing.T) {
+	cfg := emulatorConfig(t, "sqs")
+	sqs := cfg.Queue.Connections["sqs"]
+	sqs.Queue += ".fifo"
+	if err := sqsqueue.New(sqs.SQS, sqsqueue.Options{}).CreateQueue(t.Context(), sqs.Queue); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Queue.Connections["sqs"] = sqs
+	keepFailedJobs(t, cfg)
+	client := laraveltest.New(t, laravel.Options{Config: cfg, Jobs: []any{failingJob{}}, Drivers: []db.Driver{sqlite.Driver}, Logger: slog.New(slog.DiscardHandler)})
+
+	key := t.Name()
+	if _, err := queue.DeduplicationID("invoice-7").Dispatch(client.Context(), failingJob{Key: key}); err != nil {
+		t.Fatal(err)
+	}
+	client.Command("queue:work --stop-when-empty").AssertSuccessful()
+	client.Command("queue:retry all").AssertSuccessful()
+	client.Command("queue:work --stop-when-empty").AssertSuccessful()
+
+	if got := noted(key); !slices.Equal(got, []string{"ran", "failed", "ran", "failed"}) {
+		t.Errorf("noted %q, want the retry to run, not to be dropped as a repeat of the first dispatch", got)
+	}
+	client.AssertDatabaseCount("failed_jobs", 1)
+}
+
 func TestTheWorkerRunsTheJobsOnAnSQSQueue(t *testing.T) {
 	cfg := emulatorConfig(t, "sqs")
 	client := laraveltest.New(t, laravel.Options{Config: cfg, Jobs: []any{noteJob{}}})
@@ -213,24 +261,7 @@ func TestLaravelCloudKeepsTheJobsThatFailForGood(t *testing.T) {
 	cfg.Queue.Connections["cloud"] = cloud
 	// The application keeps failed jobs, so the test sees that a job
 	// Laravel Cloud kept doesn't go to its table too.
-	cfg.Database.URL = "sqlite://" + filepath.Join(t.TempDir(), "database.sqlite")
-	conn, err := db.Open(db.Config{URL: cfg.Database.URL}, sqlite.Driver)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = conn.Schema().Create(t.Context(), "failed_jobs", func(table *db.Blueprint) {
-		table.ID()
-		table.String("job_id").Unique()
-		table.String("connection")
-		table.String("queue")
-		table.LongText("payload")
-		table.LongText("error")
-		table.Timestamp("failed_at")
-	})
-	_ = conn.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	keepFailedJobs(t, cfg)
 	client := laraveltest.New(t, laravel.Options{Config: cfg, Jobs: []any{failingJob{}}, Drivers: []db.Driver{sqlite.Driver}, Logger: slog.New(slog.DiscardHandler)})
 
 	key := t.Name()

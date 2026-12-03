@@ -205,7 +205,7 @@ _, err := queue.OnQueue("orders.fifo").
 	Dispatch(r, jobs.ShipOrder{OrderID: order.ID})
 ```
 
-A deduplication ID names one job. A chain dispatched with `DeduplicationID` gives it to its first job, while `Bulk` or a batch of more than one job fails to dispatch, since the queue would keep only the first of them.
+A deduplication ID names one job. A chain dispatched with `DeduplicationID` gives it to its first job, while `Bulk` or a batch of more than one job fails to dispatch, since the queue would keep only the first of them. A [failed job](#failed-jobs) you retry goes back without its deduplication ID, so the queue doesn't drop the retry as a repeat of the first dispatch.
 
 SQS FIFO queues don't support per-message delays, so dispatch delayed jobs to a standard queue. Other drivers ignore `OnGroup` and `DeduplicationID`.
 

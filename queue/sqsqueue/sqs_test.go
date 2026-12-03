@@ -40,11 +40,7 @@ func emulator(t *testing.T, cfg config.SQS, options Options) *Driver {
 // create creates the queue named name on the emulator.
 func create(t *testing.T, d *Driver, name string) {
 	t.Helper()
-	in := map[string]any{"QueueName": name}
-	if strings.HasSuffix(name, ".fifo") {
-		in["Attributes"] = map[string]string{"FifoQueue": "true"}
-	}
-	if err := d.call(t.Context(), "CreateQueue", in, nil); err != nil {
+	if err := d.CreateQueue(t.Context(), name); err != nil {
 		t.Fatal(err)
 	}
 }
