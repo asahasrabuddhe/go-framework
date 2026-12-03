@@ -952,6 +952,43 @@ func TestChunkingInTheQuerysOrderAndBackwards(t *testing.T) {
 	})
 }
 
+func TestChunkingByIDNeedsAPositiveSize(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		posts := db.Table("dbtest_posts").On(conn)
+
+		for _, size := range []int{0, -1} {
+			var errs []error
+			for _, err := range posts.ChunkByID[Post](ctx, size, "id") {
+				errs = append(errs, err)
+			}
+			for _, err := range posts.LazyByIDDesc[Post](ctx, size, "id") {
+				errs = append(errs, err)
+			}
+			if len(errs) != 2 || errs[0] == nil || !strings.Contains(errs[0].Error(), "at least 1") || errs[1] == nil {
+				t.Errorf("chunking by ID in pages of %d yielded %v, want an error from each", size, errs)
+			}
+		}
+	})
+}
+
+func TestExistsUnderALimitOfZero(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		posts := db.Table("dbtest_posts").On(conn)
+
+		if exists, err := posts.Limit(0).Exists(ctx); err != nil || exists {
+			t.Errorf("Limit(0).Exists = %t (%v), want false", exists, err)
+		}
+		if exists, err := posts.Limit(0).UnionAll(posts).Exists(ctx); err != nil || exists {
+			t.Errorf("Limit(0).UnionAll(...).Exists = %t (%v), want false", exists, err)
+		}
+		if exists, err := posts.Limit(2).Exists(ctx); err != nil || !exists {
+			t.Errorf("Limit(2).Exists = %t (%v), want true", exists, err)
+		}
+	})
+}
+
 func TestCursorYieldsEveryRowOfOneQuery(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
 		ctx := conn.Context(t.Context())

@@ -568,6 +568,9 @@ func (q *Query) only(column string) *Query {
 
 // Exists reports whether at least one row matches the query.
 func (q *Query) Exists(ctx context.Context) (bool, error) {
+	if q.limit != nil && *q.limit == 0 {
+		return false, nil
+	}
 	conn := q.conn(ctx)
 	var sql string
 	var args []any
@@ -811,7 +814,8 @@ func withoutTable(column string) string {
 // joined queries, an unqualified key resolves against the base table; qualify
 // it (such as "posts.id") to key on another table. ChunkByID replaces any existing
 // ORDER BY clauses while respecting the query's overall limit and offset.
-// Breaking out of the loop stops fetching further pages.
+// Breaking out of the loop stops fetching further pages. ChunkByID yields an
+// error if size is less than 1.
 func (q *Query) ChunkByID[T any](ctx context.Context, size int, key string) iter.Seq2[[]T, error] {
 	return q.ChunkByIDFunc(ctx, size, key, getRows[T])
 }
@@ -837,6 +841,10 @@ func (q *Query) ChunkByIDDescFunc[T any](ctx context.Context, size int, key stri
 
 func (q *Query) chunkByID[T any](ctx context.Context, size int, key string, desc bool, get func(context.Context, *Query) ([]T, error)) iter.Seq2[[]T, error] {
 	return func(yield func([]T, error) bool) {
+		if size < 1 {
+			yield(nil, fmt.Errorf("db: ChunkByID needs a size of at least 1, but it was given %d", size))
+			return
+		}
 		base := q.grouped()
 		column := q.qualify(key)
 		after := ">"

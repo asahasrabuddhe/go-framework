@@ -997,6 +997,17 @@ func TestChunkReadsPagesInTheQuerysOrder(t *testing.T) {
 		if diff := cmp.Diff([][]string{{"Second"}, {"Hello"}}, pages); diff != "" {
 			t.Errorf("the pages of a query's limit and offset differ (-want +got):\n%s", diff)
 		}
+
+		var errs []error
+		for _, err := range model.Query[Article]().LazyByID(ctx, 0) {
+			errs = append(errs, err)
+		}
+		for _, err := range model.Query[Article]().ChunkByIDDesc(ctx, 0) {
+			errs = append(errs, err)
+		}
+		if len(errs) != 2 || errs[0] == nil || errs[1] == nil {
+			t.Errorf("LazyByID and ChunkByIDDesc in pages of 0 yielded %v, want an error from each", errs)
+		}
 	})
 }
 
