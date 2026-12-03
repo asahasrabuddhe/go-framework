@@ -261,12 +261,16 @@ type transaction struct {
 	outside *DB
 	// statements holds the statements that PrepareContext prepares.
 	statements *statements
+	// guarding is set once the savepoint that guard sets is open. Copies
+	// from AsCommitted share it, as they share the savepoint.
+	guarding *bool
 }
 
 // child returns the transaction or savepoint t, begun from d.
 func (d *DB) child(t transaction) *DB {
 	t.level = newLevel()
 	t.ended = new(atomic.Bool)
+	t.guarding = new(bool)
 	t.statements = new(statements)
 	t.outside = d
 	if d.tx != nil && d.tx.outside != nil {
@@ -398,12 +402,19 @@ func (d *DB) savepoint() string {
 // the last statement failed: rolling back to the savepoint before it ends the
 // aborted state. The last statement's error may arrive only as its rows are
 // read, which is why the check runs before the next statement rather than
-// after each one.
+// after each one. Releasing the last statement's savepoint as the next is
+// set keeps them from nesting, since PostgreSQL stacks savepoints of one
+// name and a write gives each one around it a transaction ID.
 func (d *DB) guard(ctx context.Context) {
 	if !d.guarded() {
 		return
 	}
-	if _, err := d.tx.ExecContext(ctx, "savepoint laravel_statement"); err != nil {
+	if !*d.tx.guarding {
+		_, err := d.tx.ExecContext(ctx, "savepoint laravel_statement")
+		*d.tx.guarding = err == nil
+		return
+	}
+	if _, err := d.tx.ExecContext(ctx, "release savepoint laravel_statement; savepoint laravel_statement"); err != nil {
 		_, _ = d.tx.ExecContext(ctx, "rollback to savepoint laravel_statement")
 	}
 }
