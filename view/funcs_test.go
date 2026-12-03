@@ -2,6 +2,7 @@ package view_test
 
 import (
 	"html"
+	"html/template"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -287,5 +288,50 @@ func TestExists(t *testing.T) {
 	}
 	if !view.Exists(client.Context(), "mail::button") {
 		t.Error("mail's button doesn't exist")
+	}
+}
+
+func TestMergeEscapesValuesForTheirAttribute(t *testing.T) {
+	tests := []struct {
+		name            string
+		attrs, defaults map[string]any
+		want            string
+	}{
+		{"class and style add to the defaults", map[string]any{"class": "mr-2", "style": "color: red"}, map[string]any{"class": "btn", "style": "display: flex;", "type": "button"}, `class="btn mr-2" style="display: flex; color: red" type="button"`},
+		{"the templates guide's button", map[string]any{"type": "submit", "class": "mr-2", "data-order": 42, "disabled": true}, map[string]any{"type": "button", "class": "btn"}, `class="btn mr-2" data-order="42" disabled type="submit"`},
+		{"true and false", map[string]any{"disabled": true, "hidden": false}, nil, `disabled`},
+		{"text", map[string]any{"title": `"><script>`}, nil, `title="&#34;&gt;&lt;script&gt;"`},
+		{"a web URL", map[string]any{"href": "https://example.com/?a=1&b=2"}, nil, `href="https://example.com/?a=1&amp;b=2"`},
+		{"a relative URL", map[string]any{"href": "/orders/42"}, nil, `href="/orders/42"`},
+		{"a script URL", map[string]any{"href": "javascript:alert(document.cookie)"}, nil, `href="#ZgotmplZ"`},
+		{"a script URL in a default", nil, map[string]any{"src": " JavaScript:alert(1)"}, `src="#ZgotmplZ"`},
+		{"a script URL in a form action", map[string]any{"formaction": "javascript:alert(1)"}, nil, `formaction="#ZgotmplZ"`},
+		{"a script URL in an xlink:href", map[string]any{"xlink:href": "javascript:alert(1)"}, nil, `xlink:href="#ZgotmplZ"`},
+		{"a script URL in a data URL attribute", map[string]any{"data-url": "javascript:alert(1)"}, nil, `data-url="#ZgotmplZ"`},
+		{"a script URL in a srcset", map[string]any{"srcset": "javascript:alert(1) 2x, /a.png 1x"}, nil, `srcset="#ZgotmplZ, /a.png 1x"`},
+		{"a URL in another scheme", map[string]any{"href": "tel:+15550100"}, nil, `href="#ZgotmplZ"`},
+		{"a trusted URL", map[string]any{"href": template.URL("tel:+15550100")}, nil, `href="tel:&#43;15550100"`},
+		{"an event handler", map[string]any{"onclick": "alert(1)"}, nil, `onclick="&#34;alert(1)&#34;"`},
+		{"a trusted event handler", map[string]any{"onclick": template.JS("save()")}, nil, `onclick="save()"`},
+		{"a style that breaks out", map[string]any{"style": "background: url(javascript:alert(1))"}, nil, `style="ZgotmplZ"`},
+		{"a style that breaks out after a default", map[string]any{"style": "x: expression(alert(1))"}, map[string]any{"style": "color: red"}, `style="color: red; ZgotmplZ"`},
+		{"styles with several declarations", map[string]any{"style": "color: red; margin: 0;"}, map[string]any{"style": "display: flex; gap: 1rem"}, `style="display: flex; gap: 1rem; color: red; margin: 0"`},
+		{"a declaration that breaks out", map[string]any{"style": `color: red; content: "a;b"`}, nil, `style="color: red; ZgotmplZ; ZgotmplZ"`},
+		{"a trusted style", map[string]any{"style": template.CSS("background: url(/a.png)")}, nil, `style="background: url(/a.png)"`},
+	}
+	for _, test := range tests {
+		got, err := render(t, false, `<a {{merge .attrs .defaults}}>`, map[string]any{"attrs": test.attrs, "defaults": test.defaults})
+		if want := "<a " + test.want + ">"; err != nil || got != want {
+			t.Errorf("%s: got %s, %v, want %s", test.name, got, err, want)
+		}
+	}
+}
+
+func TestMergeRejectsInvalidAttributeNames(t *testing.T) {
+	for _, name := range []string{"", "title onclick", `x="y"`, "a=b", "a>b", "a/b", "a'b", "a<b", "a\x00b", "a\tb"} {
+		_, err := render(t, false, `<a {{merge .attrs nil}}>`, map[string]any{"attrs": map[string]any{name: "x"}})
+		if err == nil || !strings.Contains(err.Error(), "isn't a valid attribute name") {
+			t.Errorf("merge of an attribute named %q failed with %v, want an invalid name error", name, err)
+		}
 	}
 }
