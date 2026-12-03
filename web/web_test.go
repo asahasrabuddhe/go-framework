@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -251,6 +252,58 @@ func TestAVisitorWhoLeavesIsNotAServerError(t *testing.T) {
 
 	if !strings.Contains(logs.String(), `msg="GET /report 499"`) || strings.Contains(logs.String(), "level=ERROR") {
 		t.Errorf("the request log doesn't show a 499 without an error:\n%s", logs)
+	}
+}
+
+func TestAStandardHandlerCanHijackTheConnection(t *testing.T) {
+	router := routing.New()
+	cleanup := web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+		r.OnFinish(func() {})
+
+		return next(r)
+	})
+	router.Middleware(cleanup).Handle("/socket", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nhello")
+		buf.Flush()
+	}))
+	handler, err := router.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, logs := kernel(handler)
+	served := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(served)
+		k.ServeHTTP(w, r)
+	}))
+	var complaints bytes.Buffer
+	server.Config.ErrorLog = log.New(&complaints, "", 0)
+	server.Start()
+	defer server.Close()
+
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "GET /socket HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+	got, _ := io.ReadAll(conn)
+	<-served
+
+	if want := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nhello"; string(got) != want {
+		t.Errorf("read %q, want %q", got, want)
+	}
+	if !strings.Contains(logs.String(), `msg="GET /socket 101"`) {
+		t.Errorf("the request log doesn't show a 101:\n%s", logs)
+	}
+	if complaints.Len() > 0 {
+		t.Errorf("the server wrote to the hijacked connection:\n%s", &complaints)
 	}
 }
 

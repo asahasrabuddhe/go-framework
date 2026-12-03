@@ -228,7 +228,7 @@ func Web(route *routing.Router, cfg *config.Config) {
 }
 ```
 
-The route still runs its middleware, so you may put a standard handler behind `auth.Authenticate`. Laravel leaves the request's body unread, so the standard handler can read the body itself.
+The route still runs its middleware, so you may put a standard handler behind `auth.Authenticate`. Laravel leaves the request's body unread, so the standard handler can read the body itself. The handler's response writer also supports `http.Flusher` and `http.Hijacker`, so a library that takes over the connection, such as a WebSocket server, works too. The request log shows a hijacked request as a `101`.
 
 To mount a standard handler for one method, start the pattern with the method, as you would for an `http.ServeMux`. For example, a payment provider's library might give you a `webhook` handler for its `POST` requests:
 

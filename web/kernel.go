@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -139,13 +140,14 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, hr *http.Request) {
 	if k.config().App.Env == config.Local {
 		level = slog.LevelInfo
 	}
+	written := &statusWriter{ResponseWriter: w}
 
 	defer func() {
 		// Cleanup happens after the visitor has the response, so it stays
 		// out of the duration.
 		elapsed := time.Since(started)
 		r.state.cancel()
-		r.state.finish(w)
+		r.state.finish(written)
 		r.state.captured.record(func() { r.state.captured.answered = true })
 
 		k.logger().Log(r.Context(), level, fmt.Sprintf("%s %s %d", r.Method, r.URL.Path, status),
@@ -180,7 +182,6 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, hr *http.Request) {
 		res.Header.Set(RequestIDHeader, r.ID())
 	}
 
-	written := &statusWriter{ResponseWriter: w}
 	res.write(written, r)
 	status = cmp.Or(written.status, res.status())
 	spanStatus = status
@@ -202,8 +203,9 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, hr *http.Request) {
 // connection failed while it was sent.
 type statusWriter struct {
 	http.ResponseWriter
-	status int
-	left   bool
+	status   int
+	left     bool
+	hijacked bool
 }
 
 // sent notes a write to the connection that failed.
@@ -243,7 +245,22 @@ func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
 
 // Flush supports handlers that ask the writer itself to flush.
 func (w *statusWriter) Flush() {
-	http.NewResponseController(w.ResponseWriter).Flush()
+	if !w.hijacked {
+		http.NewResponseController(w.ResponseWriter).Flush()
+	}
+}
+
+// Hijack supports handlers that check for [http.Hijacker] themselves, such
+// as a WebSocket library's. The connection is the handler's from then on, so
+// the log shows the request switched protocols.
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.hijacked = true
+		w.status = cmp.Or(w.status, http.StatusSwitchingProtocols)
+	}
+
+	return conn, rw, err
 }
 
 // Unwrap lets [http.ResponseController] reach the connection, to hijack it
