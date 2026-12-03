@@ -138,13 +138,16 @@ func (c *Console) ProgressGroup(message string) *ProgressGroup {
 
 // Spin runs work while showing an animated spinner labeled with message, then
 // finishes the spinner with message on success or fails it with message when
-// work returns an error:
+// work returns an error or panics:
 //
 //	users, err := c.Spin("Loading users...", func() ([]models.User, error) {
 //		return model.Query[models.User]().Get(ctx)
 //	})
 func (c *Console) Spin[T any](message string, work func() (T, error)) (T, error) {
 	spinner := c.Spinner(message)
+	// Only the first end writes, so this fails only a spinner whose work
+	// panicked, which would otherwise turn forever.
+	defer spinner.Fail(message)
 	value, err := work()
 	if err != nil {
 		spinner.Fail(message)
@@ -169,9 +172,12 @@ func (c *Console) Spin[T any](message string, work func() (T, error)) (T, error)
 // The callback may update the bar's label or hint. On the first error,
 // ProgressEach stops immediately, ends the bar with its current label (as
 // canceled for [context.Canceled] or [context.DeadlineExceeded], or as failed
-// otherwise), and returns that error.
+// otherwise), and returns that error. If work panics, the bar fails with its
+// current label before the panic goes on.
 func (c *Console) ProgressEach[T any](message string, items []T, work func(item T, bar *Progress) error) error {
 	bar := c.Progress(len(items), message)
+	// Only the first end writes, so this fails only a bar whose work panicked.
+	defer func() { bar.end(failed, bar.label()) }()
 	for _, item := range items {
 		if err := work(item, bar); err != nil {
 			ending := failed

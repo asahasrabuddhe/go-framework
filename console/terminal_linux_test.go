@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -219,6 +220,46 @@ func TestSpinFailsWithItsMessageOnATerminal(t *testing.T) {
 	out := s.output()
 	if !strings.Contains(out, "◐ Loading users...") || !strings.HasSuffix(out, "\r\x1b[2K■ Loading users...\r\n") {
 		t.Errorf("the terminal shows %q, want the spinner turning, then the failure", out)
+	}
+}
+
+func TestDisplaysFailWhenTheirWorkPanics(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		run  func(c *console.Console)
+		want string
+	}{
+		{"Spin", func(c *console.Console) {
+			c.Spin("Loading users...", func() (int, error) { panic("the database is down") })
+		}, "■ Loading users...\r\n"},
+		{"ProgressEach", func(c *console.Console) {
+			c.ProgressEach("Importing users...", []string{"Taylor"}, func(name string, bar *console.Progress) error {
+				bar.Message("Importing " + name + "...")
+				panic("the database is down")
+			})
+		}, "■ Importing Taylor...\r\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := openScreen(t)
+			c := console.New(nil, s.tty, s.tty)
+			before := runtime.NumGoroutine()
+
+			func() {
+				defer func() {
+					if r := recover(); r != "the database is down" {
+						t.Errorf("%s panicked with %v, want the work's panic", tt.name, r)
+					}
+				}()
+				tt.run(c)
+			}()
+
+			if out := s.output(); !strings.HasSuffix(out, tt.want) {
+				t.Errorf("the terminal ends with %q, want %q", out, tt.want)
+			}
+			if after := runtime.NumGoroutine(); after > before {
+				t.Errorf("%d goroutines run after the panic, want at most the %d from before", after, before)
+			}
+		})
 	}
 }
 

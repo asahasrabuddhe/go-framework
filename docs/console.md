@@ -581,7 +581,7 @@ return c.ProgressEach(
 )
 ```
 
-If the function returns an error, `ProgressEach` stops at once, fails the progress bar, and returns the error.
+If the function returns an error, `ProgressEach` stops at once, fails the progress bar, and returns the error. If it panics, the progress bar fails before the panic goes on.
 
 <a name="running-work-with-a-spinner"></a>
 ### Running work with a spinner
@@ -594,7 +594,7 @@ users, err := c.Spin("Loading users...", func() ([]models.User, error) {
 })
 ```
 
-If the function returns an error, the spinner shows the failure and `Spin` returns the error.
+If the function returns an error, the spinner shows the failure and `Spin` returns the error. If it panics, the spinner shows the failure before the panic goes on.
 
 To show several progress bars and spinners together under one heading, such as for work that runs in goroutines of its own, start them from the `*console.ProgressGroup` that `c.ProgressGroup` returns, then end that group with `Finish`.
 
