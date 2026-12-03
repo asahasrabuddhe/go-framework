@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1495,5 +1496,50 @@ func TestTracingStartAcceptsKeyValueArgs(t *testing.T) {
 	tags, _ := got["tags"].([]string)
 	if !slices.Equal(tags, []string{"go", "laravel"}) {
 		t.Errorf("span tags = %#v, want [go laravel]", got["tags"])
+	}
+}
+
+type apiKey struct{ key string }
+
+func (apiKey) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+func TestTracingStartResolvesLogValuersAndFlattensGroups(t *testing.T) {
+	options := laravel.Options{
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/work", func(r *web.Request) *web.Response {
+					_, span := tracing.Start(r, "CustomWork",
+						"creds", apiKey{"sk_live_123"},
+						slog.Any("other", apiKey{"sk_live_456"}),
+						slog.Group("user", "id", 7, "key", apiKey{"sk_live_789"}),
+						"big", uint64(1<<63),
+						"small", uint64(5),
+					)
+					span.End()
+					return web.Text("ok")
+				})
+			},
+		},
+	}
+	exporter := traced(&options)
+	client := laraveltest.New(t, options)
+
+	client.Get("/work").AssertOK()
+
+	span := spanNamed(t, exporter.GetSpans(), "CustomWork")
+	got := map[string]any{}
+	for _, attr := range span.Attributes {
+		got[string(attr.Key)] = attr.Value.AsInterface()
+	}
+	want := map[string]any{
+		"creds":    "[redacted]",
+		"other":    "[redacted]",
+		"user.id":  int64(7),
+		"user.key": "[redacted]",
+		"big":      "9223372036854775808",
+		"small":    int64(5),
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("span attributes = %#v, want %#v", got, want)
 	}
 }

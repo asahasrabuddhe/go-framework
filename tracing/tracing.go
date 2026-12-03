@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -58,20 +59,40 @@ func parseAttrs(args []any) []attribute.KeyValue {
 		case attribute.KeyValue:
 			attrs = append(attrs, a)
 		case slog.Attr:
-			attrs = append(attrs, toAttribute(a.Key, a.Value))
+			attrs = appendAttr(attrs, "", a)
 		case string:
 			if i+1 == len(args) {
 				attrs = append(attrs, attribute.String("!BADKEY", a))
 				break
 			}
 			i++
-			attrs = append(attrs, toAttribute(a, slog.AnyValue(args[i])))
+			attrs = appendAttr(attrs, "", slog.Any(a, args[i]))
 		default:
 			attrs = append(attrs, attribute.String("!BADKEY", fmt.Sprint(a)))
 		}
 	}
 
 	return attrs
+}
+
+// appendAttr resolves [slog.LogValuer] values, so a span never records what
+// the logs redact, and flattens groups into dot-separated keys as log span
+// events do.
+func appendAttr(attrs []attribute.KeyValue, prefix string, attr slog.Attr) []attribute.KeyValue {
+	attr.Value = attr.Value.Resolve()
+	if attr.Equal(slog.Attr{}) {
+		return attrs
+	}
+	if attr.Value.Kind() == slog.KindGroup {
+		next := telemetry.JoinGroup(prefix, attr.Key)
+		for _, member := range attr.Value.Group() {
+			attrs = appendAttr(attrs, next, member)
+		}
+
+		return attrs
+	}
+
+	return append(attrs, toAttribute(telemetry.JoinGroup(prefix, attr.Key), attr.Value))
 }
 
 // toAttribute converts value, which slog has normalized to its kinds, such
@@ -85,7 +106,11 @@ func toAttribute(key string, value slog.Value) attribute.KeyValue {
 	case slog.KindInt64:
 		return attribute.Int64(key, value.Int64())
 	case slog.KindUint64:
-		return attribute.Int64(key, int64(value.Uint64()))
+		// OpenTelemetry has no unsigned attributes, so a value too large for
+		// an int64 stays exact as a string instead of wrapping negative.
+		if n := value.Uint64(); n <= math.MaxInt64 {
+			return attribute.Int64(key, int64(n))
+		}
 	case slog.KindFloat64:
 		return attribute.Float64(key, value.Float64())
 	}

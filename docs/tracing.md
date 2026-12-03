@@ -150,7 +150,7 @@ func PopularPosts(ctx context.Context, user models.User) ([]models.Post, error) 
 }
 ```
 
-A span records only the attributes you pass to `tracing.Start`. You may pass key-value pairs as in `slog` (`"user.id", user.ID`), `slog.Attr` values, or OpenTelemetry `attribute.KeyValue` values. This span records the user's ID, while sensitive fields like the user's email address stay out of your traces. The returned `tracing.Span` is an alias for OpenTelemetry's `trace.Span`, so you may add attributes as the work goes on with `span.SetAttributes`, or mark the span as failed with `span.SetStatus(codes.Error, err.Error())`.
+A span records only the attributes you pass to `tracing.Start`. You may pass key-value pairs as in `slog` (`"user.id", user.ID`), `slog.Attr` values, or OpenTelemetry `attribute.KeyValue` values. This span records the user's ID, while sensitive fields like the user's email address stay out of your traces. A value that implements `slog.LogValuer` is recorded as its `LogValue`, so a type that redacts itself in your logs is redacted in your spans too, and an `slog.Group` is flattened into dot-separated keys such as `user.id`. The returned `tracing.Span` is an alias for OpenTelemetry's `trace.Span`, so you may add attributes as the work goes on with `span.SetAttributes`, or mark the span as failed with `span.SetStatus(codes.Error, err.Error())`.
 
 Any messages you [log](logging.md) with a span's context, at or above your configured log level, are attached to that span as events. Work you run with the [`task` package](tasks.md), and [background work](context.md#background-work) you start with `r.Background` or `laravel.Background`, stays inside the span that started it.
 
