@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"go.laravel.com/config"
+	"go.laravel.com/db"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/schema"
 )
@@ -24,8 +25,19 @@ func CreateTables(ctx context.Context) error {
 		locksTable = cmp.Or(cfg.LockTable, locksTable)
 	}
 
+	// MySQL's and MariaDB's default collations ignore case and accents, which
+	// would let "token:AbC" read the value stored under "token:abc". The
+	// binary collations must not pad either, or "token " would match "token".
+	var collation string
+	switch db.From(ctx).Dialect() {
+	case db.MySQL:
+		collation = "utf8mb4_0900_bin"
+	case db.MariaDB:
+		collation = "utf8mb4_nopad_bin"
+	}
+
 	err := schema.Create(ctx, valuesTable, func(table *schema.Blueprint) {
-		table.String("key").Primary()
+		table.String("key").Collation(collation).Primary()
 		table.MediumText("value")
 		table.Timestamp("expiration").Index()
 	})
@@ -34,7 +46,7 @@ func CreateTables(ctx context.Context) error {
 	}
 
 	return schema.Create(ctx, locksTable, func(table *schema.Blueprint) {
-		table.String("key").Primary()
+		table.String("key").Collation(collation).Primary()
 		table.String("owner")
 		table.Timestamp("expiration").Index()
 	})

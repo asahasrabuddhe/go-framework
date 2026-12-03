@@ -985,3 +985,51 @@ func TestPruneDeletesExpiredRowsAtOnce(t *testing.T) {
 		t.Errorf("pruning a store that isn't a PruningStore reported %t, %v, want false, nil", prunes, err)
 	}
 }
+
+type tableNames struct{ config *config.Config }
+
+func (a tableNames) Config() *config.Config { return a.config }
+
+func TestCreatedTablesMatchKeysByTheirExactText(t *testing.T) {
+	for _, u := range []struct{ name, url string }{
+		{"sqlite", "sqlite::memory:"},
+		{"postgres", os.Getenv("LARAVEL_TEST_POSTGRES_URL")},
+		{"mysql", os.Getenv("LARAVEL_TEST_MYSQL_URL")},
+	} {
+		t.Run(u.name, func(t *testing.T) {
+			if u.url == "" {
+				t.Skip("no database URL is set")
+			}
+			conn := open(t, u.url)
+			for _, table := range []string{"cachetest_cache", "cachetest_locks"} {
+				if _, err := conn.Exec(t.Context(), "drop table "+table); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := &config.Config{}
+			cfg.Cache.Table, cfg.Cache.LockTable = "cachetest_cache", "cachetest_locks"
+			if err := cache.CreateTables(scope.With(conn.Context(t.Context()), tableNames{cfg})); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			c := cache.New(cache.NewDatabaseStore(conn, "cachetest_cache", conn, "cachetest_locks"), "")
+
+			keys := []string{"token:abc", "token:AbC", "token:abc ", "café", "cafe"}
+			for _, key := range keys {
+				if err := c.Put(ctx, key, key, time.Minute); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, key := range keys {
+				if got, ok, err := c.Get[string](ctx, key); got != key || !ok || err != nil {
+					t.Errorf("%s holds %q, %v, %v, want its own key", key, got, ok, err)
+				}
+			}
+			for _, name := range []string{"report:1", "Report:1"} {
+				if acquired, err := c.Lock(name, time.Minute).Acquire(ctx); !acquired || err != nil {
+					t.Errorf("the lock %s was acquired: %v (%v), want true", name, acquired, err)
+				}
+			}
+		})
+	}
+}
