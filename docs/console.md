@@ -379,7 +379,7 @@ func (*CreateUser) Run(ctx context.Context, c *console.Console) error {
 queue, err := c.Ask(ctx, "Which queue?", console.Default("default"))
 ```
 
-Each prompt takes the command's context, so if the person presses Ctrl+C during a prompt, the prompt returns the context's error. Returning that error exits the command with status 130 without reporting an error.
+Each prompt takes the command's context, so if the person presses Ctrl+C during a prompt, the prompt returns the context's error. Returning that error exits the command with status 130 without reporting an error. A prompt that stops early leaves what's typed next for the next prompt, so a command may give a prompt a timeout and then ask again.
 
 <a name="validating-answers"></a>
 ### Validating answers

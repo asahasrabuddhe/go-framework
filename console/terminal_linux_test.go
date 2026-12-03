@@ -63,11 +63,10 @@ func openScreen(t *testing.T) *screen {
 			}
 		}
 	}()
-	// Closing the master ends any read a prompt left blocked on tty. The
-	// tty itself stays open for the rest of the run: a read that outlived its
-	// test holds tty's descriptor number and restores its terminal state when
-	// it returns, which would land on a later test's terminal if the number
-	// were reused.
+	// Closing the master ends the console's read of tty, which outlives the
+	// test. The tty itself stays open for the rest of the run, so that read
+	// can't land on a later test's terminal through a reused descriptor
+	// number.
 	t.Cleanup(func() { master.Close() })
 
 	return s
@@ -534,5 +533,61 @@ func TestRawPromptsStopAndRestoreTerminalOnTrappedSignal(t *testing.T) {
 				t.Errorf("%s left terminal in raw mode (Lflag=%#x)", tt.name, mode.Lflag)
 			}
 		})
+	}
+}
+
+func TestAPromptThatStopsEarlyLeavesTheNextKeysForTheNextPromptOnATerminal(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		ask  func(ctx context.Context, c *console.Console) error
+	}{
+		{"menu", func(ctx context.Context, c *console.Console) error {
+			_, err := c.Choice(ctx, "Which role?", []string{"admin", "editor"})
+			return err
+		}},
+		{"editor", func(ctx context.Context, c *console.Console) error {
+			_, err := c.Ask(ctx, "Email?")
+			return err
+		}},
+		{"secret", func(ctx context.Context, c *console.Console) error {
+			_, err := c.Secret(ctx, "Password")
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := openScreen(t)
+			c := console.New(s.tty, s.tty, s.tty)
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			if err := tt.ask(ctx, c); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("the first prompt returned %v, want the context's error", err)
+			}
+
+			go s.typeKeys("\x1b[B", "\r")
+			ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if role, err := c.Choice(ctx, "Which role?", []string{"admin", "editor"}); err != nil || role != "editor" {
+				t.Errorf("the next menu returned %q, %v", role, err)
+			}
+		})
+	}
+}
+
+func TestSecretHidesTheAnswerAndLeavesTheNextLineOnATerminal(t *testing.T) {
+	s := openScreen(t)
+	c := console.New(s.tty, s.tty, s.tty)
+	go s.typeKeys("hunter3", "\x7f2\rtaylor@laravel.com\r")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	password, err := c.Secret(ctx, "Password")
+	if err != nil || password != "hunter2" {
+		t.Errorf("Secret returned %q, %v", password, err)
+	}
+	if email, err := c.Ask(ctx, "Email?"); err != nil || email != "taylor@laravel.com" {
+		t.Errorf("the next Ask returned %q, %v", email, err)
+	}
+	if out := s.output(); strings.Contains(out, "hunter") {
+		t.Errorf("the terminal shows the secret: %q", out)
 	}
 }

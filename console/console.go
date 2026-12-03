@@ -25,7 +25,6 @@
 package console
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -83,8 +82,11 @@ type Console struct {
 	// marks says whether messages show their markers, which they do on a
 	// terminal, uncolored under NO_COLOR.
 	marks bool
-	// lines reads Input a line at a time.
-	lines *bufio.Reader
+	// chunks receives what's read from Input, pending is what's read but
+	// not yet answered, and inputErr is the error that ended Input.
+	chunks   chan chunk
+	pending  []byte
+	inputErr error
 	// board is the display that's redrawing in place, if any.
 	board atomic.Pointer[board]
 	// answered reports whether a prompt was just answered on a terminal, so

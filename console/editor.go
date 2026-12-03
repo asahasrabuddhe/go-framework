@@ -68,7 +68,7 @@ func (c *Console) raw(ctx context.Context, file *os.File, draw func(), finish fu
 
 	draw()
 	for {
-		read, err := c.readKey(ctx, file)
+		read, err := c.readKey(ctx)
 		switch {
 		case ctx.Err() != nil:
 			finish("", true)
@@ -80,12 +80,15 @@ func (c *Console) raw(ctx context.Context, file *os.File, draw func(), finish fu
 			return err
 		}
 
-		for _, key := range splitKeys(read) {
+		keys := splitKeys(read)
+		for i, key := range keys {
 			if key == "\x03" {
+				c.unread(keys[i+1:])
 				finish("", true)
 				return interrupted
 			}
 			if answer, done := press(key); done {
+				c.unread(keys[i+1:])
 				finish(answer, false)
 				return nil
 			}

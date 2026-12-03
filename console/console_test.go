@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"go.laravel.com/console"
 )
@@ -272,6 +273,55 @@ func TestCtrlCStopsAPromptOfACommandThatTrapsIt(t *testing.T) {
 
 	if exit, ok := errors.AsType[*console.ExitError](err); !ok || exit.Code != 130 {
 		t.Errorf("Ask returned %v, want it to stop with status 130", err)
+	}
+}
+
+func TestAPromptThatStopsEarlyLeavesTheNextLineForTheNextPrompt(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		stop func(c *console.Console) error
+	}{
+		{"its context ends", func(c *console.Console) error {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			_, err := c.Ask(ctx, "Name?")
+			return err
+		}},
+		{"a trapped Ctrl+C", func(c *console.Console) error {
+			signals := make(chan os.Signal, 1)
+			c.Signals = signals
+			time.AfterFunc(20*time.Millisecond, func() { signals <- os.Interrupt })
+			_, err := c.Choice(t.Context(), "Really quit?", []string{"yes", "no"})
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input, typing := io.Pipe()
+			defer typing.Close()
+			c := console.New(input, &bytes.Buffer{}, &bytes.Buffer{})
+			if err := tt.stop(c); err == nil {
+				t.Fatal("the first prompt returned no error")
+			}
+
+			go io.WriteString(typing, "second answer\n")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if answer, err := c.Ask(ctx, "Name?"); err != nil || answer != "second answer" {
+				t.Errorf("the next Ask returned %q, %v", answer, err)
+			}
+		})
+	}
+}
+
+func TestPromptsAfterTheInputEndsDontWait(t *testing.T) {
+	c, _, _ := answering("last")
+	if answer, err := c.Ask(t.Context(), "Name?"); err != nil || answer != "last" {
+		t.Errorf("Ask returned %q, %v", answer, err)
+	}
+	for range 2 {
+		if answer, err := c.Ask(t.Context(), "Name?", console.Required()); err == nil || !strings.Contains(err.Error(), "needs an answer") {
+			t.Errorf("Ask after the input ended returned %q, %v, want an error", answer, err)
+		}
 	}
 }
 

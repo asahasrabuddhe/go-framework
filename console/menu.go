@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"strings"
-	"syscall"
 	"unicode"
 
 	"go.laravel.com/internal/terminal"
@@ -204,32 +203,4 @@ func (c *Console) drawMenu(m *picker, p *prompt) {
 	}
 
 	m.rows = c.redraw(m.rows, lines, 0, column)
-}
-
-// readKey reads the next key pressed, such as \x1b[A for the up arrow, or
-// returns early when ctx ends or a trapped SIGINT or SIGTERM arrives.
-func (c *Console) readKey(ctx context.Context, file *os.File) (string, error) {
-	type read struct {
-		key string
-		err error
-	}
-	keys := make(chan read, 1)
-	go func() {
-		buf := make([]byte, 8)
-		n, err := file.Read(buf)
-		keys <- read{string(buf[:n]), err}
-	}()
-
-	for {
-		select {
-		case r := <-keys:
-			return r.key, r.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case sig := <-c.Signals:
-			if sig == os.Interrupt || sig == syscall.SIGTERM {
-				return "", interrupted
-			}
-		}
-	}
 }

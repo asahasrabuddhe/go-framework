@@ -1,7 +1,7 @@
 package console
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"golang.org/x/term"
 
@@ -690,6 +691,9 @@ func (c *Console) ask(ctx context.Context, p *prompt) (string, error) {
 		case ctx.Err() != nil:
 			io.WriteString(c.stderr, "\n")
 			return "", ctx.Err()
+		case errors.Is(err, interrupted):
+			io.WriteString(c.stderr, "\n")
+			return "", err
 		case err != nil && !errors.Is(err, io.EOF):
 			return "", err
 		}
@@ -720,59 +724,140 @@ func (c *Console) ask(ctx context.Context, p *prompt) (string, error) {
 }
 
 // readLine reads a line of Input, or returns early when ctx ends or the
-// command's trapped Ctrl+C or SIGTERM arrives. The read then stays blocked,
-// so the command should return. Other trapped signals that arrive while it
-// waits are dropped. A secret line isn't shown as it's typed on a terminal.
+// command's trapped Ctrl+C or SIGTERM arrives. A line that comes after it
+// returns early goes to the next prompt. Other trapped signals that arrive
+// while it waits are dropped. A secret line isn't shown as it's typed on a
+// terminal.
 func (c *Console) readLine(ctx context.Context, secret bool) (string, error) {
-	type read struct {
-		line string
-		err  error
+	if file, ok := c.Input.(*os.File); ok && secret && term.IsTerminal(int(file.Fd())) {
+		return c.readSecret(ctx, file)
 	}
-	lines := make(chan read, 1)
-	completed := false
+	for {
+		if i := bytes.IndexByte(c.pending, '\n'); i >= 0 {
+			line := string(c.pending[:i+1])
+			c.pending = c.pending[i+1:]
+			return line, nil
+		}
+		if c.inputErr != nil {
+			line := string(c.pending)
+			c.pending = nil
+			return line, c.inputErr
+		}
+		if err := c.fill(ctx); err != nil {
+			return "", err
+		}
+	}
+}
 
-	file, isFile := c.Input.(*os.File)
-	if secret && isFile && term.IsTerminal(int(file.Fd())) {
-		fd := int(file.Fd())
-		state, err := term.GetState(fd)
+// readSecret reads a line from the terminal in raw mode, so it isn't shown
+// as it's typed.
+func (c *Console) readSecret(ctx context.Context, file *os.File) (string, error) {
+	fd := int(file.Fd())
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	defer term.Restore(fd, state)
+
+	var line []rune
+	for {
+		read, err := c.readKey(ctx)
 		if err != nil {
 			return "", err
 		}
-		// ReadPassword turns echo back on when it returns, which it doesn't
-		// when ctx ends or a trapped signal interrupts the prompt first.
-		defer func() {
-			if !completed {
-				term.Restore(fd, state)
+		keys := splitKeys(read)
+		for i, key := range keys {
+			switch key {
+			case "\r", "\n":
+				c.unread(keys[i+1:])
+				return string(line), nil
+			case "\x03":
+				c.unread(keys[i+1:])
+				return "", interrupted
+			case "\x04":
+				if len(line) == 0 {
+					return "", io.EOF
+				}
+			case "\x7f", "\b":
+				if len(line) > 0 {
+					line = line[:len(line)-1]
+				}
+			case "\x15":
+				line = line[:0]
+			default:
+				if r := []rune(key); len(r) > 0 && unicode.IsPrint(r[0]) {
+					line = append(line, r...)
+				}
 			}
-		}()
-		go func() {
-			line, err := term.ReadPassword(fd)
-			lines <- read{string(line), err}
-		}()
-	} else {
-		if c.lines == nil {
-			c.lines = bufio.NewReader(c.Input)
 		}
-		go func() {
-			line, err := c.lines.ReadString('\n')
-			lines <- read{line, err}
-		}()
 	}
+}
 
+// readKey reads the next keys pressed, such as \x1b[A for the up arrow, or
+// returns early when ctx ends or a trapped SIGINT or SIGTERM arrives. Keys
+// pressed after it returns early go to the next prompt.
+func (c *Console) readKey(ctx context.Context) (string, error) {
+	for len(c.pending) == 0 {
+		if c.inputErr != nil {
+			return "", c.inputErr
+		}
+		if err := c.fill(ctx); err != nil {
+			return "", err
+		}
+	}
+	keys := string(c.pending)
+	c.pending = nil
+
+	return keys, nil
+}
+
+// unread puts keys back, for the next prompt to read.
+func (c *Console) unread(keys []string) {
+	c.pending = append([]byte(strings.Join(keys, "")), c.pending...)
+}
+
+// A chunk is what one read of Input returned.
+type chunk struct {
+	data []byte
+	err  error
+}
+
+// fill waits for the next chunk of Input and adds it to what's pending, or
+// returns early when ctx ends or a trapped SIGINT or SIGTERM arrives. One
+// goroutine reads Input for the life of the console, so a prompt that
+// returns early leaves what's typed next for the next prompt, rather than a
+// read of its own that would take it.
+func (c *Console) fill(ctx context.Context) error {
+	if c.chunks == nil {
+		c.chunks = make(chan chunk, 1)
+		go readInput(c.Input, c.chunks)
+	}
 	for {
 		select {
-		case r := <-lines:
-			completed = true
-			return r.line, r.err
+		case r := <-c.chunks:
+			c.pending = append(c.pending, r.data...)
+			c.inputErr = r.err
+			return nil
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return ctx.Err()
 		case sig := <-c.Signals:
 			// A command that traps Ctrl+C still stops at a prompt, as it
 			// does in a menu, since its context never ends.
 			if sig == os.Interrupt || sig == syscall.SIGTERM {
-				io.WriteString(c.stderr, "\n")
-				return "", interrupted
+				return interrupted
 			}
+		}
+	}
+}
+
+// readInput sends each chunk of input to chunks, until a read fails.
+func readInput(input io.Reader, chunks chan<- chunk) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := input.Read(buf)
+		chunks <- chunk{bytes.Clone(buf[:n]), err}
+		if err != nil {
+			return
 		}
 	}
 }
