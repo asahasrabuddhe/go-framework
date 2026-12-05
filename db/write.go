@@ -228,36 +228,60 @@ func (q *Query) insertSQL(conn *DB, verb string, rows []Values) (string, []any, 
 		return "", nil, err
 	}
 	rows = resolveRows(rows)
-	columns := slices.Sorted(maps.Keys(rows[0]))
+	columns := make([]string, 0, len(rows[0]))
+	for k := range rows[0] {
+		columns = append(columns, k)
+	}
+	slices.Sort(columns)
 	if len(columns) == 0 {
 		return "", nil, errors.New("db: an insert needs at least one column")
 	}
 
-	var tuples []string
-	var args []any
+	d := conn.dialect
+	var sb strings.Builder
+	sb.Grow(len(verb) + len(q.table) + len(columns)*16 + len(rows)*len(columns)*4 + 32)
+	sb.WriteString(verb)
+	sb.WriteByte(' ')
+	if d == MySQL || d == MariaDB {
+		d.writeQuoted(&sb, q.tableName())
+	} else {
+		d.writeQuoted(&sb, q.table)
+	}
+	sb.WriteString(" (")
+	for i, col := range columns {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		d.writeQuoted(&sb, col)
+	}
+	sb.WriteString(") values ")
+
+	args := make([]any, 0, len(rows)*len(columns))
 	for i, row := range rows {
 		if len(row) != len(columns) {
 			return "", nil, fmt.Errorf("db: every inserted row needs the same columns, but row %d has %d and row 0 has %d", i, len(row), len(columns))
 		}
-		marks := make([]string, len(columns))
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
 		for j, column := range columns {
 			value, ok := row[column]
 			if !ok {
 				return "", nil, fmt.Errorf("db: every inserted row needs the same columns, but row %d has no %s", i, column)
 			}
-			operand, err := conn.operand(value)
-			if err != nil {
+			if j > 0 {
+				sb.WriteString(", ")
+			}
+			var err error
+			if args, err = writeOperand(&sb, args, conn, value); err != nil {
 				return "", nil, err
 			}
-			marks[j] = operand.SQL
-			args = append(args, operand.Args...)
 		}
-		tuples = append(tuples, "("+strings.Join(marks, ", ")+")")
+		sb.WriteByte(')')
 	}
 
-	sql := verb + " " + q.into(conn) + " (" + conn.quoteAll(columns) + ") values " + strings.Join(tuples, ", ")
-
-	return sql, args, nil
+	return sb.String(), args, nil
 }
 
 // into returns the table an insert writes to. MySQL and MariaDB refuse an
@@ -320,9 +344,11 @@ func (q *Query) Update(ctx context.Context, values Values) (int64, error) {
 // rows.
 func (q *Query) updateSQL(conn *DB, values Values) (string, []any, error) {
 	// Writes to the keys of one JSON column set the column once.
-	writes := map[string][]jsonWrite{}
-	paths := map[string]jsonPath{}
+	var writes map[string][]jsonWrite
+	var paths map[string]jsonPath
+	columns := make([]string, 0, len(values))
 	for column, value := range values {
+		columns = append(columns, column)
 		if !strings.Contains(column, "->") {
 			continue
 		}
@@ -331,36 +357,60 @@ func (q *Query) updateSQL(conn *DB, values Values) (string, []any, error) {
 			return "", nil, err
 		}
 		path.column = unqualified(path.column)
+		if writes == nil {
+			writes = map[string][]jsonWrite{}
+			paths = map[string]jsonPath{}
+		}
 		paths[column] = path
 		writes[path.column] = append(writes[path.column], jsonWrite{path.steps, value})
 	}
 	for _, w := range writes {
 		slices.SortFunc(w, func(a, b jsonWrite) int { return strings.Compare(pathLiteral(a.steps), pathLiteral(b.steps)) })
 	}
+	slices.Sort(columns)
 
-	var sets []string
-	var args []any
-	for _, column := range slices.Sorted(maps.Keys(values)) {
-		sql, more, err := "", []any(nil), error(nil)
-		if path, ok := paths[column]; ok {
-			if writes[path.column] == nil {
+	d := conn.dialect
+	var sb strings.Builder
+	sb.Grow(len(q.table) + len(columns)*20 + 32)
+	sb.WriteString("update ")
+	d.writeQuoted(&sb, q.table)
+	sb.WriteString(" set ")
+
+	args := make([]any, 0, len(columns)+len(q.wheres))
+	first := true
+	for _, column := range columns {
+		if paths != nil {
+			if path, ok := paths[column]; ok {
+				if writes[path.column] == nil {
+					continue
+				}
+				sql, more, err := d.jsonAssignment(path.column, writes[path.column])
+				if err != nil {
+					return "", nil, err
+				}
+				writes[path.column] = nil
+				if !first {
+					sb.WriteString(", ")
+				}
+				first = false
+				sb.WriteString(sql)
+				args = append(args, more...)
 				continue
 			}
-			sql, more, err = conn.dialect.jsonAssignment(path.column, writes[path.column])
-			writes[path.column] = nil
-		} else {
-			var operand Expr
-			operand, err = conn.operand(values[column])
-			sql, more = conn.quote(unqualified(column))+" = "+operand.SQL, operand.Args
 		}
-		if err != nil {
+		if !first {
+			sb.WriteString(", ")
+		}
+		first = false
+		d.writeQuoted(&sb, unqualified(column))
+		sb.WriteString(" = ")
+		var err error
+		if args, err = writeOperand(&sb, args, conn, values[column]); err != nil {
 			return "", nil, err
 		}
-		sets = append(sets, sql)
-		args = append(args, more...)
 	}
 
-	return q.writeSQL(conn, "update "+conn.quote(q.table)+" set "+strings.Join(sets, ", "), args)
+	return q.writeSQL(conn, sb.String(), args)
 }
 
 // unqualified returns a column without its table, as in votes for
@@ -438,7 +488,7 @@ func (q *Query) writeSQL(conn *DB, statement string, args []any) (string, []any,
 	switch err := q.writable(); {
 	case err != nil:
 		return "", nil, err
-	case len(q.joins) > 0 || len(q.groups) > 0 || len(q.havings) > 0 || len(q.orders) > 0 || q.limit != nil || q.offset > 0:
+	case len(q.joins) > 0 || len(q.groups) > 0 || len(q.havings) > 0 || len(q.orders) > 0 || q.hasLimit || q.offset > 0:
 		return "", nil, errors.New("db: an update or delete can't have joins, groups, an order, or a limit: filter by a subquery instead, such as WhereIn(\"id\", subquery)")
 	}
 
@@ -612,9 +662,19 @@ func resolveValues(values Values) Values {
 }
 
 func resolveRows(rows []Values) []Values {
-	resolved := make([]Values, len(rows))
+	var resolved []Values
 	for i, row := range rows {
-		resolved[i] = resolveValues(row)
+		r := resolveValues(row)
+		if resolved == nil && reflect.ValueOf(r).Pointer() != reflect.ValueOf(row).Pointer() {
+			resolved = make([]Values, len(rows))
+			copy(resolved[:i], rows[:i])
+		}
+		if resolved != nil {
+			resolved[i] = r
+		}
+	}
+	if resolved == nil {
+		return rows
 	}
 
 	return resolved
@@ -653,18 +713,40 @@ func (q *Query) returning(ctx context.Context, conn *DB, verb, statement string,
 		return fmt.Errorf("db: %s has no returning clause for %s statements: run the %[2]s, then read the rows", databaseName(d), verb)
 	}
 
-	columns, err := compile(conn, fragments(q.columns))
-	if err != nil {
-		return err
-	}
-	clause := " returning *"
-	if len(columns) > 0 {
-		list, columnArgs := joined(columns)
-		clause = " returning " + list
-		args = append(args, columnArgs...)
+	var sb strings.Builder
+	sb.Grow(len(statement) + len(q.columns)*14 + 16)
+	sb.WriteString(statement)
+	if len(q.columns) == 0 {
+		sb.WriteString(" returning *")
+	} else {
+		sb.WriteString(" returning ")
+		d := conn.dialect
+		for i, col := range q.columns {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			if col.sql == nil {
+				if !strings.Contains(col.name, "->") {
+					d.writeQuoted(&sb, col.name)
+				} else {
+					sql, err := d.column(col.name)
+					if err != nil {
+						return err
+					}
+					sb.WriteString(sql)
+				}
+			} else {
+				expr, err := col.sql(conn)
+				if err != nil {
+					return err
+				}
+				sb.WriteString(expr.SQL)
+				args = append(args, expr.Args...)
+			}
+		}
 	}
 
-	rows, err := conn.rows(ctx, statementHold, conn.rebind(statement+clause), args...)
+	rows, err := conn.rows(ctx, statementHold, conn.rebind(sb.String()), args...)
 	if err != nil {
 		return err
 	}

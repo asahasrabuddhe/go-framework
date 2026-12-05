@@ -45,14 +45,12 @@ type channelRoute struct {
 }
 
 // Private registers an authorization callback for private channels matching
-// pattern, such as "orders.{order}". Return true to allow the subscription:
+// pattern, such as "orders.{order}". Guests are refused with 403 Forbidden
+// before authorize runs, so user is never nil. Return true to allow the
+// subscription:
 //
-//	channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
-//		user := r.User[models.User]()
-//		if user == nil {
-//			return false, nil
-//		}
-//		order, err := model.Find[models.Order](r, r.PathValue("order"))
+//	channel.Private("orders.{order}", func(r *web.Request, user *models.User) (bool, error) {
+//		order, err := model.FromRoute[models.Order](r, "order")
 //		if err != nil {
 //			return false, err
 //		}
@@ -64,21 +62,25 @@ type channelRoute struct {
 // (such as an unauthenticated guest or a missing record) refuse the
 // subscription with 403 Forbidden. Private panics if pattern is invalid or
 // already registered.
-func (c *Channels) Private(pattern string, authorize func(r *web.Request) (bool, error)) {
+func (c *Channels) Private[U any](pattern string, authorize func(r *web.Request, user *U) (bool, error)) {
 	c.add(broadcast.PrivateChannel, pattern, func(r *web.Request) (*broadcast.Member, bool, error) {
-		allowed, err := authorize(r)
+		user := r.User[U]()
+		if user == nil {
+			return nil, false, errUnauthenticated
+		}
+		allowed, err := authorize(r, user)
 
 		return nil, allowed, err
 	})
 }
 
 // Presence registers an authorization callback for presence channels matching
-// pattern. Return the [*broadcast.Member] visible to other channel subscribers,
-// or nil to refuse the subscription:
+// pattern. Guests are refused with 403 Forbidden before join runs, so user is
+// never nil. Return the [*broadcast.Member] visible to other channel
+// subscribers, or nil to refuse the subscription:
 //
-//	channel.Presence("teams.{team}", func(r *web.Request) (*broadcast.Member, error) {
-//		user := r.User[models.User]()
-//		if user == nil || strconv.FormatInt(user.TeamID, 10) != r.PathValue("team") {
+//	channel.Presence("teams.{team}", func(r *web.Request, user *models.User) (*broadcast.Member, error) {
+//		if strconv.FormatInt(user.TeamID, 10) != r.PathValue("team") {
 //			return nil, nil
 //		}
 //
@@ -86,13 +88,45 @@ func (c *Channels) Private(pattern string, authorize func(r *web.Request) (bool,
 //	})
 //
 // Error handling and panic conditions match [Channels.Private].
-func (c *Channels) Presence(pattern string, join func(r *web.Request) (*broadcast.Member, error)) {
+func (c *Channels) Presence[U any](pattern string, join func(r *web.Request, user *U) (*broadcast.Member, error)) {
+	c.add(broadcast.PresenceChannel, pattern, func(r *web.Request) (*broadcast.Member, bool, error) {
+		user := r.User[U]()
+		if user == nil {
+			return nil, false, errUnauthenticated
+		}
+		member, err := join(r, user)
+
+		return member, member != nil, err
+	})
+}
+
+// PrivateRequest registers an authorization callback for private channels
+// without resolving a typed user from the request. Use it in reusable packages
+// that do not know the application's user type, or for channels authenticated
+// without a session user (such as a signed token). The callback is responsible
+// for refusing unauthorized visitors.
+func (c *Channels) PrivateRequest(pattern string, authorize func(r *web.Request) (bool, error)) {
+	c.add(broadcast.PrivateChannel, pattern, func(r *web.Request) (*broadcast.Member, bool, error) {
+		allowed, err := authorize(r)
+
+		return nil, allowed, err
+	})
+}
+
+// PresenceRequest registers an authorization callback for presence channels
+// without resolving a typed user from the request, as [Channels.PrivateRequest]
+// does for private channels.
+func (c *Channels) PresenceRequest(pattern string, join func(r *web.Request) (*broadcast.Member, error)) {
 	c.add(broadcast.PresenceChannel, pattern, func(r *web.Request) (*broadcast.Member, bool, error) {
 		member, err := join(r)
 
 		return member, member != nil, err
 	})
 }
+
+// errUnauthenticated marks a guest rejected by Private or Presence before
+// invoking its callback.
+var errUnauthenticated = errors.New("unauthenticated")
 
 // Via signs channel authorization grants using the named broadcast connection
 // instead of the default connection.
@@ -190,6 +224,9 @@ func (c *Channels) authorize(r *web.Request) *web.Response {
 		r.SetPathValue(name, value)
 	}
 	member, allowed, err := route.authorize(r)
+	if errors.Is(err, errUnauthenticated) {
+		return refuse(r, slog.LevelInfo, wire, "the visitor isn't signed in")
+	}
 	if err != nil {
 		return refused(r, slog.LevelInfo, wire, fmt.Errorf("the channel's callback refused it: %w", err))
 	}

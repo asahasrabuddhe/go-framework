@@ -58,7 +58,7 @@ func TestFrameworkTableMigrationHelpers(t *testing.T) {
 	if err := cache.Put(ctx, "k", "v", time.Minute); err != nil {
 		t.Fatalf("cache.Put failed: %v", err)
 	}
-	if ok, err := cache.Lock(ctx, "l", time.Minute).Acquire(ctx); err != nil || !ok {
+	if ok, err := cache.Lock("l", time.Minute).Acquire(ctx); err != nil || !ok {
 		t.Fatalf("cache.Lock Acquire failed: %v, %v", ok, err)
 	}
 

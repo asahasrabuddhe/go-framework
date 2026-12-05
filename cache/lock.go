@@ -54,8 +54,9 @@ func (l *AtomicLock) Acquire(ctx context.Context) (bool, error) {
 	if l.ttl <= 0 {
 		return false, fmt.Errorf("cache: the lock %s was restored, so it has no lifetime to be acquired for", l.name)
 	}
+	c := l.cache.in(ctx)
 
-	return l.cache.store.AcquireLock(ctx, l.cache.prefix+l.name, l.owner, l.ttl)
+	return c.store.AcquireLock(ctx, c.prefix+l.name, l.owner, l.ttl)
 }
 
 // Block polls for the lock until it is acquired, wait elapses, or ctx is
@@ -87,7 +88,7 @@ func (l *AtomicLock) Block(ctx context.Context, wait time.Duration) error {
 // already holds the lock, (true, err) after running fn, or (false, err) if
 // acquiring the lock fails:
 //
-//	ran, err := cache.Lock(ctx, "rebuild-index", time.Minute).Run(ctx, func(ctx context.Context) error {
+//	ran, err := cache.Lock("rebuild-index", time.Minute).Run(ctx, func(ctx context.Context) error {
 //		return rebuildIndex(ctx)
 //	})
 func (l *AtomicLock) Run(ctx context.Context, fn func(ctx context.Context) error) (bool, error) {
@@ -102,7 +103,7 @@ func (l *AtomicLock) Run(ctx context.Context, fn func(ctx context.Context) error
 // BlockRun waits up to wait to acquire the lock like [AtomicLock.Block], runs
 // fn while holding it, and releases the lock when fn returns or panics:
 //
-//	err := cache.Lock(ctx, "billing-sync", time.Minute).BlockRun(ctx, 5*time.Second, func(ctx context.Context) error {
+//	err := cache.Lock("billing-sync", time.Minute).BlockRun(ctx, 5*time.Second, func(ctx context.Context) error {
 //		return syncBilling(ctx)
 //	})
 func (l *AtomicLock) BlockRun(ctx context.Context, wait time.Duration, fn func(ctx context.Context) error) error {
@@ -147,7 +148,7 @@ func (l *AtomicLock) Refresh(ctx context.Context) (bool, error) {
 // holds it, returning false if another owner holds the lock. Use RefreshFor to
 // extend a restored lock:
 //
-//	refreshed, err := cache.RestoreLock(ctx, "processing", owner).RefreshFor(ctx, time.Minute)
+//	refreshed, err := cache.RestoreLock("processing", owner).RefreshFor(ctx, time.Minute)
 //
 // RefreshFor panics if ttl is not positive.
 func (l *AtomicLock) RefreshFor(ctx context.Context, ttl time.Duration) (bool, error) {
@@ -157,20 +158,23 @@ func (l *AtomicLock) RefreshFor(ctx context.Context, ttl time.Duration) (bool, e
 	if l.owner == "" {
 		return false, nil
 	}
+	c := l.cache.in(ctx)
 
-	return l.cache.store.AcquireLock(ctx, l.cache.prefix+l.name, l.owner, ttl)
+	return c.store.AcquireLock(ctx, c.prefix+l.name, l.owner, ttl)
 }
 
 // IsLocked reports whether any owner currently holds the lock.
 func (l *AtomicLock) IsLocked(ctx context.Context) (bool, error) {
-	owner, err := l.cache.store.LockOwner(ctx, l.cache.prefix+l.name)
+	c := l.cache.in(ctx)
+	owner, err := c.store.LockOwner(ctx, c.prefix+l.name)
 
 	return owner != "", err
 }
 
 // IsOwned reports whether this lock's owner token currently holds the lock.
 func (l *AtomicLock) IsOwned(ctx context.Context) (bool, error) {
-	owner, err := l.cache.store.LockOwner(ctx, l.cache.prefix+l.name)
+	c := l.cache.in(ctx)
+	owner, err := c.store.LockOwner(ctx, c.prefix+l.name)
 
 	return owner != "" && owner == l.owner, err
 }
@@ -182,14 +186,16 @@ func (l *AtomicLock) Release(ctx context.Context) (bool, error) {
 	if l.owner == "" {
 		return false, nil
 	}
+	c := l.cache.in(ctx)
 
-	return l.cache.store.ReleaseLock(context.WithoutCancel(ctx), l.cache.prefix+l.name, l.owner)
+	return c.store.ReleaseLock(context.WithoutCancel(ctx), c.prefix+l.name, l.owner)
 }
 
 // ForceRelease deletes the lock regardless of who holds it. Like
 // [AtomicLock.Release], it detaches from ctx cancellation.
 func (l *AtomicLock) ForceRelease(ctx context.Context) error {
-	_, err := l.cache.store.ReleaseLock(context.WithoutCancel(ctx), l.cache.prefix+l.name, "")
+	c := l.cache.in(ctx)
+	_, err := c.store.ReleaseLock(context.WithoutCancel(ctx), c.prefix+l.name, "")
 
 	return err
 }

@@ -51,12 +51,14 @@ type Response struct {
 }
 
 func newResponse(contentType string, body []byte) *Response {
-	res := &Response{Status: http.StatusOK, Header: http.Header{}, Body: body}
+	var header http.Header
 	if contentType != "" {
-		res.Header.Set("Content-Type", contentType)
+		header = http.Header{"Content-Type": {contentType}}
+	} else {
+		header = http.Header{}
 	}
 
-	return res
+	return &Response{Status: http.StatusOK, Header: header, Body: body}
 }
 
 // Text returns a 200 OK plain-text [*Response] with Content-Type

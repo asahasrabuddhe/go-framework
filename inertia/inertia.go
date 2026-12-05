@@ -27,6 +27,7 @@ import (
 
 	"go.laravel.com/config"
 	"go.laravel.com/head"
+	"go.laravel.com/internal/inertiadevtools"
 	"go.laravel.com/internal/reason"
 	"go.laravel.com/session"
 	"go.laravel.com/vite"
@@ -120,6 +121,7 @@ func mustFrom(r *web.Request, caller string) *state {
 // Handle attaches Inertia state and shared props to r, runs next, and adapts
 // the resulting response to the Inertia protocol.
 func (m Middleware) Handle(r *web.Request, next web.Next) *web.Response {
+	inertiadevtools.Mark(r)
 	visit := r.Header.Get(headerInertia) != ""
 	version := m.version(r)
 	if visit && r.Method == http.MethodGet && r.Header.Get(headerVersion) != version {

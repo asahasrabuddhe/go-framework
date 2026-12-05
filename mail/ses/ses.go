@@ -60,9 +60,8 @@ type tag struct {
 }
 
 type request struct {
-	FromEmailAddress string
-	Destination      destination
-	Content          struct {
+	Destination destination
+	Content     struct {
 		Raw struct {
 			Data []byte
 		}
@@ -88,7 +87,6 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 	}
 
 	body := request{
-		FromEmailAddress: email.From.Email,
 		Destination: destination{
 			ToAddresses:  emails(email.To),
 			CcAddresses:  emails(email.CC),

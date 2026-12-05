@@ -1749,6 +1749,7 @@ type Section struct {
 	ParentID *int64
 	Name     string
 
+	Parent   *Section  `model:"belongs_to,foreign_key=parent_id"`
 	Children []Section `model:"has_many,foreign_key=parent_id"`
 }
 
@@ -1935,5 +1936,573 @@ func TestWhereRelationFiltersBySingleRelatedCondition(t *testing.T) {
 		if diff := cmp.Diff([]string{"Hello"}, titlesOf(rustArticles, articleTitle)); diff != "" {
 			t.Errorf("WhereRelationEq on belongs_to_many (-want +got):\n%s", diff)
 		}
+	})
+}
+
+func (Article) Recent(q *model.Builder[Article]) *model.Builder[Article] {
+	return q.Latest("id")
+}
+
+type orderedArticlesUser struct {
+	ID             int64     `json:"id"`
+	Name           string    `json:"name"`
+	RecentArticles []Article `model:"has_many,foreign_key=user_id,scope=Recent"`
+}
+
+func (orderedArticlesUser) TableName() string { return "modeltest_users" }
+
+func TestGroupedRelationQueriesIgnoreOrderBy(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		related(t, conn)
+
+		t.Run("WithCountQuery", func(t *testing.T) {
+			users, err := model.Query[User]().
+				WithCountQuery("articles", func(q *model.Builder[Article]) *model.Builder[Article] {
+					return q.Where("votes", ">", 0).Latest("id")
+				}).
+				OrderBy("id").
+				Get(ctx)
+			if err != nil {
+				t.Fatalf("WithCountQuery failed: %v", err)
+			}
+			got := map[string]int{}
+			for _, u := range users {
+				got[u.Name] = u.ArticlesCount
+			}
+			if diff := cmp.Diff(map[string]int{"Taylor": 2, "Abigail": 1, "Nuno": 0}, got); diff != "" {
+				t.Errorf("WithCountQuery counts differ (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("WhereHasCount", func(t *testing.T) {
+			users, err := model.Query[User]().
+				WhereHasCount("articles", ">=", 1, func(q *model.Builder[Article]) *model.Builder[Article] {
+					return q.Where("votes", ">", 0).Latest("id")
+				}).
+				OrderBy("name").
+				Get(ctx)
+			if err != nil {
+				t.Fatalf("WhereHasCount failed: %v", err)
+			}
+			if diff := cmp.Diff([]string{"Abigail", "Taylor"}, titlesOf(users, userName)); diff != "" {
+				t.Errorf("WhereHasCount users differ (-want +got):\n%s", diff)
+			}
+
+			none, err := model.Query[orderedArticlesUser]().
+				WhereHasCount("recent_articles", "=", 0, func(q *model.Builder[Article]) *model.Builder[Article] {
+					return q.Distinct()
+				}).
+				OrderBy("name").
+				Get(ctx)
+			if err != nil {
+				t.Fatalf("WhereHasCount = 0 on ordered relation failed: %v", err)
+			}
+			got := make([]string, len(none))
+			for i, u := range none {
+				got[i] = u.Name
+			}
+			if diff := cmp.Diff([]string{"Nuno"}, got); diff != "" {
+				t.Errorf("WhereHasCount = 0 users differ (-want +got):\n%s", diff)
+			}
+
+			some, err := model.Query[orderedArticlesUser]().
+				WhereHasCount("recent_articles", ">=", 1, func(q *model.Builder[Article]) *model.Builder[Article] {
+					return q.Distinct()
+				}).
+				OrderBy("name").
+				Get(ctx)
+			if err != nil {
+				t.Fatalf("WhereHasCount >= 1 on ordered relation failed: %v", err)
+			}
+			gotSome := make([]string, len(some))
+			for i, u := range some {
+				gotSome[i] = u.Name
+			}
+			if diff := cmp.Diff([]string{"Abigail", "Taylor"}, gotSome); diff != "" {
+				t.Errorf("WhereHasCount >= 1 users differ (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("WhereHas and WhereDoesntHave", func(t *testing.T) {
+			distinct := func(q *model.Builder[Article]) *model.Builder[Article] { return q.Distinct() }
+			for name, test := range map[string]struct {
+				query *model.Builder[orderedArticlesUser]
+				want  []string
+			}{
+				"WhereHas":        {model.Query[orderedArticlesUser]().WhereHas("recent_articles", distinct), []string{"Abigail", "Taylor"}},
+				"WhereDoesntHave": {model.Query[orderedArticlesUser]().WhereDoesntHave("recent_articles", distinct), []string{"Nuno"}},
+			} {
+				users, err := test.query.OrderBy("name").Get(ctx)
+				if err != nil {
+					t.Errorf("%s on an ordered relation failed: %v", name, err)
+					continue
+				}
+				got := make([]string, len(users))
+				for i, u := range users {
+					got[i] = u.Name
+				}
+				if diff := cmp.Diff(test.want, got); diff != "" {
+					t.Errorf("%s users differ (-want +got):\n%s", name, diff)
+				}
+			}
+		})
+
+		t.Run("OrderByCount", func(t *testing.T) {
+			users, err := model.Query[orderedArticlesUser]().
+				OrderByCountDesc("recent_articles").
+				OrderBy("name").
+				Get(ctx)
+			if err != nil {
+				t.Fatalf("OrderByCountDesc failed: %v", err)
+			}
+			got := make([]string, len(users))
+			for i, u := range users {
+				got[i] = u.Name
+			}
+			if diff := cmp.Diff([]string{"Taylor", "Abigail", "Nuno"}, got); diff != "" {
+				t.Errorf("OrderByCountDesc order differs (-want +got):\n%s", diff)
+			}
+		})
+	})
+}
+
+func TestDoesntHaveAndZeroHasCountHandleSelfReferencesAndRelations(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		b := related(t, conn)
+		for _, statement := range []string{
+			"drop table if exists modeltest_sections",
+			"create table modeltest_sections (id bigint primary key, parent_id bigint null, name varchar(255) not null)",
+		} {
+			if _, err := conn.Exec(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		books, music, jazz := int64(1), int64(2), int64(3)
+		for _, c := range []Section{
+			{ID: books, Name: "Books"},
+			{ID: music, Name: "Music"},
+			{ID: jazz, ParentID: &music, Name: "Jazz"},
+			{ID: 4, ParentID: &music, Name: "Rock"},
+			{ID: 5, ParentID: &books, Name: "Poetry"},
+			{ID: 6, ParentID: &jazz, Name: "Bebop"},
+		} {
+			if err := model.Create(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		sectionNames := func(q *model.Builder[Section]) []string {
+			t.Helper()
+			rows, err := q.OrderBy("name").Get(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return titlesOf(rows, func(c Section) string { return c.Name })
+		}
+
+		for _, c := range []struct {
+			name  string
+			query *model.Builder[Section]
+			want  []string
+			noAgg bool
+		}{
+			{
+				name:  "self has children",
+				query: model.Query[Section]().Has("children"),
+				want:  []string{"Books", "Jazz", "Music"},
+				noAgg: true,
+			},
+			{
+				name:  "self has parent (null key)",
+				query: model.Query[Section]().Has("parent"),
+				want:  []string{"Bebop", "Jazz", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self has nested children.children",
+				query: model.Query[Section]().Has("children.children"),
+				want:  []string{"Music"},
+				noAgg: true,
+			},
+			{
+				name:  "self doesn't have nested children.children",
+				query: model.Query[Section]().DoesntHave("children.children"),
+				want:  []string{"Bebop", "Books", "Jazz", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self or has children",
+				query: model.Query[Section]().Where("name", "=", "Poetry").OrHas("children"),
+				want:  []string{"Books", "Jazz", "Music", "Poetry"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count >= 1",
+				query: model.Query[Section]().HasCount("children", ">=", 1),
+				want:  []string{"Books", "Jazz", "Music"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count > 0",
+				query: model.Query[Section]().HasCount("children", ">", 0),
+				want:  []string{"Books", "Jazz", "Music"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count != 0",
+				query: model.Query[Section]().HasCount("children", "!=", 0),
+				want:  []string{"Books", "Jazz", "Music"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count <> 0",
+				query: model.Query[Section]().HasCount("children", "<>", 0),
+				want:  []string{"Books", "Jazz", "Music"},
+				noAgg: true,
+			},
+			{
+				name:  "self doesn't have children",
+				query: model.Query[Section]().DoesntHave("children"),
+				want:  []string{"Bebop", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self doesn't have parent (null key)",
+				query: model.Query[Section]().DoesntHave("parent"),
+				want:  []string{"Books", "Music"},
+				noAgg: true,
+			},
+			{
+				name: "self where doesn't have child named Jazz",
+				query: model.Query[Section]().WhereDoesntHave("children", func(q *model.Builder[Section]) *model.Builder[Section] {
+					return q.Where("name", "=", "Jazz")
+				}),
+				want:  []string{"Bebop", "Books", "Jazz", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name: "nested self where doesn't have leaf child",
+				query: model.Query[Section]().WhereDoesntHave("children", func(q *model.Builder[Section]) *model.Builder[Section] {
+					return q.DoesntHave("children")
+				}),
+				want:  []string{"Bebop", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count = 0",
+				query: model.Query[Section]().HasCount("children", "=", 0),
+				want:  []string{"Bebop", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count <= 0",
+				query: model.Query[Section]().HasCount("children", "<=", 0),
+				want:  []string{"Bebop", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count < 1",
+				query: model.Query[Section]().HasCount("children", "<", 1),
+				want:  []string{"Bebop", "Poetry", "Rock"},
+				noAgg: true,
+			},
+			{
+				name:  "self has count < 2",
+				query: model.Query[Section]().HasCount("children", "<", 2),
+				want:  []string{"Bebop", "Books", "Jazz", "Poetry", "Rock"},
+			},
+			{
+				name:  "self has count <> 1",
+				query: model.Query[Section]().HasCount("children", "<>", 1),
+				want:  []string{"Bebop", "Music", "Poetry", "Rock"},
+			},
+			{
+				name:  "self has count >= 0",
+				query: model.Query[Section]().HasCount("children", ">=", 0),
+				want:  []string{"Bebop", "Books", "Jazz", "Music", "Poetry", "Rock"},
+			},
+		} {
+			if diff := cmp.Diff(c.want, sectionNames(c.query)); diff != "" {
+				t.Errorf("%s (-want +got):\n%s", c.name, diff)
+			}
+			if c.noAgg {
+				sql, _, err := c.query.ToSQL(ctx)
+				if err != nil {
+					t.Fatalf("%s ToSQL: %v", c.name, err)
+				}
+				lower := strings.ToLower(sql)
+				if strings.Contains(lower, "group by") || strings.Contains(lower, "having") {
+					t.Errorf("%s unexpectedly aggregated: %s", c.name, sql)
+				}
+			}
+		}
+
+		// of_many, has_many_through, and belongs_to_many with join-row filtering.
+		withoutHelloLatest, err := model.Query[User]().WhereDoesntHave("latest_article", func(q *model.Builder[Article]) *model.Builder[Article] {
+			return q.Where("title", "=", "Second")
+		}).OrderBy("name").Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]string{"Abigail", "Nuno"}, titlesOf(withoutHelloLatest, userName)); diff != "" {
+			t.Errorf("WhereDoesntHave(latest_article) (-want +got):\n%s", diff)
+		}
+
+		withoutComments, err := model.Query[User]().DoesntHave("article_comments").OrderBy("name").Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]string{"Nuno"}, titlesOf(withoutComments, userName)); diff != "" {
+			t.Errorf("DoesntHave(article_comments) (-want +got):\n%s", diff)
+		}
+
+		if _, err := db.Table("article_tag").On(conn).
+			Where("article_id", "=", b.hello.ID).
+			Where("tag_id", "=", b.rust.ID).
+			Update(ctx, db.Values{"pinned": true}); err != nil {
+			t.Fatal(err)
+		}
+		withoutPinnedTag, err := model.Query[Article]().WhereDoesntHave("tags", func(q *model.Builder[Tag]) *model.Builder[Tag] {
+			return q.Where("article_tag.pinned", "=", true)
+		}).OrderBy("title").Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]string{"Guest", "Second"}, titlesOf(withoutPinnedTag, articleTitle)); diff != "" {
+			t.Errorf("WhereDoesntHave(tags, pinned) (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestDoesntHaveAndHasCountPlanAntiJoinOnPostgres(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		if conn.Dialect() != db.Postgres {
+			t.Skip("checks PostgreSQL query plans")
+		}
+		ctx := conn.Context(t.Context())
+		related(t, conn)
+
+		if _, err := conn.Exec(ctx, "create index modeltest_articles_user_id_idx on modeltest_articles (user_id)"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "insert into modeltest_users (name, email) select 'User ' || g, 'user' || g || '@example.com' from generate_series(1, 2000) g"); err != nil {
+			t.Fatal(err)
+		}
+		// Give 10,000 articles to 4 out of every 5 users (skipping multiples of 5),
+		// so unmatched users appear throughout the primary-key order.
+		if _, err := conn.Exec(ctx, "insert into modeltest_articles (user_id, author_email, title, votes) select ((g - 1) % 1600) + 1 + (((g - 1) % 1600) / 4), 'user' || (((g - 1) % 1600) + 1 + (((g - 1) % 1600) / 4)) || '@example.com', 'Post ' || g, g % 50 from generate_series(1, 10000) g"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "analyze modeltest_users"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "analyze modeltest_articles"); err != nil {
+			t.Fatal(err)
+		}
+
+		err := db.Transaction(ctx, func(ctx context.Context) error {
+			// Tight work_mem forces NOT IN subqueries into an O(N*M) unhashed
+			// SubPlan + Materialize, whereas NOT EXISTS stays a relational Anti Join.
+			if _, err := db.Exec(ctx, "set local work_mem = '64kB'"); err != nil {
+				return err
+			}
+
+			readArticles := func() (int64, error) {
+				counts, err := db.Select[int64](ctx, "select coalesce(seq_tup_read + idx_tup_fetch, 0) from pg_stat_xact_user_tables where relname = ?", "modeltest_articles")
+				if err != nil || len(counts) != 1 {
+					return 0, err
+				}
+				return counts[0], nil
+			}
+
+			// Verify Limit(15) stops early instead of scanning all 10,000+ articles,
+			// including for an ordered relation on DoesntHave, Has, zero-only HasCount,
+			// positive-existence HasCount, and OrHas.
+			limitChecks := []struct {
+				name      string
+				run       func() ([]int64, error)
+				wantFirst int64
+				wantLast  int64
+				maxRead   int64
+			}{
+				{
+					name: "DoesntHave Limit 15",
+					run: func() ([]int64, error) {
+						return model.Query[User]().DoesntHave("articles").OrderBy("id").Limit(15).Pluck[int64](ctx, "id")
+					},
+					wantFirst: 5, wantLast: 75, maxRead: 500,
+				},
+				{
+					name: "ordered DoesntHave Limit 15",
+					run: func() ([]int64, error) {
+						return model.Query[orderedArticlesUser]().DoesntHave("recent_articles").OrderBy("id").Limit(15).Pluck[int64](ctx, "id")
+					},
+					wantFirst: 5, wantLast: 75, maxRead: 500,
+				},
+				{
+					name: "ordered HasCount = 0 Limit 15",
+					run: func() ([]int64, error) {
+						return model.Query[orderedArticlesUser]().HasCount("recent_articles", "=", 0).OrderBy("id").Limit(15).Pluck[int64](ctx, "id")
+					},
+					wantFirst: 5, wantLast: 75, maxRead: 500,
+				},
+				{
+					name: "ordered Has Limit 15",
+					run: func() ([]int64, error) {
+						return model.Query[orderedArticlesUser]().Has("recent_articles").OrderBy("id").Limit(15).Pluck[int64](ctx, "id")
+					},
+					wantFirst: 1, wantLast: 18, maxRead: 200,
+				},
+				{
+					name: "OrHas Limit 15",
+					run: func() ([]int64, error) {
+						return model.Query[User]().Where("name", "=", "User 2").OrHas("articles").OrderBy("id").Limit(15).Pluck[int64](ctx, "id")
+					},
+					wantFirst: 1, wantLast: 17, maxRead: 200,
+				},
+				{
+					name: "HasCount >= 1 Limit 15",
+					run: func() ([]int64, error) {
+						return model.Query[User]().HasCount("articles", ">=", 1).OrderBy("id").Limit(15).Pluck[int64](ctx, "id")
+					},
+					wantFirst: 1, wantLast: 18, maxRead: 200,
+				},
+			}
+			for _, lc := range limitChecks {
+				before, err := readArticles()
+				if err != nil {
+					return err
+				}
+				ids, err := lc.run()
+				if err != nil {
+					return err
+				}
+				if len(ids) != 15 || ids[0] != lc.wantFirst || ids[14] != lc.wantLast {
+					t.Errorf("%s returned %v, want 15 users with IDs %d..%d", lc.name, ids, lc.wantFirst, lc.wantLast)
+				}
+				after, err := readArticles()
+				if err != nil {
+					return err
+				}
+				if delta := after - before; delta >= lc.maxRead {
+					t.Errorf("%s read %d article rows, want < %d rather than scanning all 10,000+", lc.name, delta, lc.maxRead)
+				}
+			}
+
+			queries := []struct {
+				name      string
+				query     *model.Builder[User]
+				wantPlan  string
+				noAggSQL  bool
+				noAggPlan bool
+			}{
+				{"DoesntHave", model.Query[User]().DoesntHave("articles"), "Anti Join", true, true},
+				{"DoesntHave Limit 15", model.Query[User]().DoesntHave("articles").OrderBy("id").Limit(15), "Anti Join", true, true},
+				{"WhereDoesntHave", model.Query[User]().WhereDoesntHave("articles", func(q *model.Builder[Article]) *model.Builder[Article] { return q.Where("votes", ">", 20) }), "Anti Join", true, true},
+				{"HasCount = 0", model.Query[User]().HasCount("articles", "=", 0), "Anti Join", true, true},
+				{"HasCount <= 0", model.Query[User]().HasCount("articles", "<=", 0), "Anti Join", true, true},
+				{"HasCount < 1", model.Query[User]().HasCount("articles", "<", 1), "Anti Join", true, true},
+				{"HasCount < 2", model.Query[User]().HasCount("articles", "<", 2), "Anti Join", false, false},
+				{"Has", model.Query[User]().Has("articles"), "Join", true, false},
+				{"Has Limit 15", model.Query[User]().Has("articles").OrderBy("id").Limit(15), "Semi Join", true, true},
+				{"WhereHas", model.Query[User]().WhereHas("articles", func(q *model.Builder[Article]) *model.Builder[Article] { return q.Where("votes", ">", 20) }), "Join", true, false},
+				{"HasCount >= 1", model.Query[User]().HasCount("articles", ">=", 1), "Join", true, false},
+				{"HasCount >= 1 Limit 15", model.Query[User]().HasCount("articles", ">=", 1).OrderBy("id").Limit(15), "Semi Join", true, true},
+				{"HasCount > 0", model.Query[User]().HasCount("articles", ">", 0), "Join", true, false},
+				{"HasCount != 0", model.Query[User]().HasCount("articles", "!=", 0), "Join", true, false},
+				{"HasCount <> 0", model.Query[User]().HasCount("articles", "<>", 0), "Join", true, false},
+			}
+			for _, tc := range queries {
+				sql, args, err := tc.query.ToSQL(ctx)
+				if err != nil {
+					return err
+				}
+				lines, err := db.Select[string](ctx, "explain "+sql, args...)
+				if err != nil {
+					return err
+				}
+				plan := strings.Join(lines, "\n")
+				if !strings.Contains(plan, tc.wantPlan) || strings.Contains(plan, "SubPlan") {
+					t.Errorf("%s plan did not use %s without SubPlan:\n%s", tc.name, tc.wantPlan, plan)
+				}
+				if tc.noAggSQL && (strings.Contains(strings.ToLower(sql), "group by") || strings.Contains(strings.ToLower(sql), "having")) {
+					t.Errorf("%s unexpectedly grouped in SQL:\n%s", tc.name, sql)
+				}
+				if tc.noAggPlan && strings.Contains(plan, "Aggregate") {
+					t.Errorf("%s unexpectedly aggregated in plan:\nsql: %s\nplan:\n%s", tc.name, sql, plan)
+				}
+			}
+
+			// Inside OR, correlated EXISTS probes the index per outer row instead of
+			// materializing the full child table into an unhashed SubPlan.
+			for _, tc := range []struct {
+				name  string
+				query *model.Builder[User]
+			}{
+				{"OrHas", model.Query[User]().Where("name", "=", "User 5").OrHas("articles").OrderBy("id").Limit(15)},
+				{"OrWhereHas", model.Query[User]().Where("name", "=", "User 5").OrWhereHas("articles", func(q *model.Builder[Article]) *model.Builder[Article] { return q.Where("votes", ">", 20) }).OrderBy("id").Limit(15)},
+			} {
+				sql, args, err := tc.query.ToSQL(ctx)
+				if err != nil {
+					return err
+				}
+				lines, err := db.Select[string](ctx, "explain "+sql, args...)
+				if err != nil {
+					return err
+				}
+				plan := strings.Join(lines, "\n")
+				if strings.Contains(plan, "Materialize") || strings.Contains(plan, "Seq Scan on modeltest_articles") || !strings.Contains(plan, "modeltest_articles_user_id_idx") {
+					t.Errorf("%s plan did not probe modeltest_articles_user_id_idx without materializing:\n%s", tc.name, plan)
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestRelationsKeepWorkingAfterAColumnIsAdded(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		b := related(t, conn)
+
+		runChecks := func(phase string) {
+			t.Helper()
+
+			users, err := model.Query[User]().
+				With("articles").
+				WithQuery("articles", func(q *model.Builder[Article]) *model.Builder[Article] {
+					return q.OrderBy("id").Limit(1)
+				}).
+				OrderBy("id").Get(ctx)
+			if err != nil || len(users) != 3 || len(users[0].Articles) != 1 {
+				t.Fatalf("%s With(limited articles) = (%d users, %v)", phase, len(users), err)
+			}
+
+			articles, err := model.Query[Article]().With("user", "taggings").OrderBy("id").Get(ctx)
+			if err != nil || len(articles) != 3 || articles[0].User == nil || len(articles[0].Taggings) != 2 {
+				t.Fatalf("%s With(user, taggings) = (%d articles, %v)", phase, len(articles), err)
+			}
+
+			related, err := model.Related[ArticleTag](&b.hello, "taggings").OrderBy("id").Get(ctx)
+			if err != nil || len(related) != 2 {
+				t.Fatalf("%s Related(taggings) = (%d rows, %v), want 2", phase, len(related), err)
+			}
+		}
+
+		runChecks("before")
+
+		for _, table := range []string{"modeltest_users", "modeltest_articles", "modeltest_tags", "article_tag"} {
+			if _, err := conn.Exec(ctx, "alter table "+table+" add column extra_note varchar(255) null"); err != nil {
+				t.Fatalf("alter table %s: %v", table, err)
+			}
+		}
+
+		runChecks("after")
 	})
 }

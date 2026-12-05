@@ -31,13 +31,11 @@ func TestEveryContextMethodOfAHandleHasAPackageFunction(t *testing.T) {
 				"ReadStream": storage.ReadStream, "WriteStream": storage.WriteStream,
 				"Exists": storage.Exists, "Missing": storage.Missing, "Delete": storage.Delete,
 				"Copy": storage.Copy, "Move": storage.Move, "CopyToDisk": storage.CopyToDisk, "MoveToDisk": storage.MoveToDisk,
-				"Size": storage.Size, "LastModified": storage.LastModified, "MimeType": storage.MimeType,
+				"Size": storage.Size, "LastModified": storage.LastModified, "MimeType": storage.MimeType, "Stat": storage.Stat,
 				"Files": storage.Files, "AllFiles": storage.AllFiles, "Directories": storage.Directories, "AllDirectories": storage.AllDirectories,
 				"MakeDirectory": storage.MakeDirectory, "DirectoryExists": storage.DirectoryExists, "DeleteDirectory": storage.DeleteDirectory,
 				"URL": storage.URL, "TemporaryURL": storage.TemporaryURL, "TemporaryUploadURL": storage.TemporaryUploadURL,
 			},
-			// storage.Metadata is the type the method returns.
-			without: []string{"Metadata"},
 		},
 		{
 			pkg: "queue",

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/db/postgres"
 )
@@ -16,7 +17,7 @@ import (
 // replicated opens a connection whose writer is the MySQL server and whose
 // read replica is the MariaDB server. Each server's dbtest_servers table
 // holds its own name, so a read shows which one answered.
-func replicated(t *testing.T, sticky bool) *db.DB {
+func replicated(t *testing.T, sticky config.Sticky) *db.DB {
 	t.Helper()
 
 	writerURL, readerURL := os.Getenv("LARAVEL_TEST_MYSQL_URL"), os.Getenv("LARAVEL_TEST_MARIADB_URL")
@@ -65,7 +66,7 @@ func server(t *testing.T, ctx context.Context, conn *db.DB) string {
 }
 
 func TestReadsGoToTheReplicaAndWritesToTheWriter(t *testing.T) {
-	conn := replicated(t, false)
+	conn := replicated(t, config.NeverSticky)
 	ctx := db.TrackWrites(t.Context())
 
 	if got := server(t, ctx, conn); got != "replica" {
@@ -75,12 +76,12 @@ func TestReadsGoToTheReplicaAndWritesToTheWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := server(t, ctx, conn); got != "replica" {
-		t.Errorf("without Sticky, a select after a write ran on the %s, want the replica", got)
+		t.Errorf("with NeverSticky, a select after a write ran on the %s, want the replica", got)
 	}
 	if got := server(t, ctx, conn.Writer()); got != "written" {
 		t.Errorf("Writer() read %q, want the writer's updated row", got)
 	}
-	if got := server(t, ctx, db.Writer(conn.Context(ctx))); got != "written" {
+	if got := server(t, ctx, db.From(db.Writer(conn.Context(ctx)))); got != "written" {
 		t.Errorf("db.Writer(ctx) read %q, want the writer's updated row", got)
 	}
 
@@ -120,7 +121,7 @@ func TestReadsGoToTheReplicaAndWritesToTheWriter(t *testing.T) {
 }
 
 func TestStickyReadsUseTheWriterAfterAWriteInTheSameContext(t *testing.T) {
-	conn := replicated(t, true)
+	conn := replicated(t, config.StickyAfterWrites)
 	request, other := db.TrackWrites(t.Context()), db.TrackWrites(t.Context())
 
 	if got := server(t, request, conn); got != "replica" {
@@ -247,7 +248,7 @@ func host(t *testing.T, rawURL string) string {
 func TestAWriteURLTakesWritesWhileHostReplicasKeepTheBaseURL(t *testing.T) {
 	for name, urls := range endpoints(t) {
 		t.Run(name, func(t *testing.T) {
-			conn, err := db.Open(db.Config{URL: urls["base"], WriteURL: urls["writer"], ReadHosts: []string{host(t, urls["base"])}, Sticky: true}, drivers...)
+			conn, err := db.Open(db.Config{URL: urls["base"], WriteURL: urls["writer"], ReadHosts: []string{host(t, urls["base"])}}, drivers...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -276,6 +277,15 @@ func TestAWriteURLTakesWritesWhileHostReplicasKeepTheBaseURL(t *testing.T) {
 			}
 			if got := server(t, sticky, conn); got != "written" {
 				t.Errorf("a sticky read after a write read %q, want the write URL's updated row", got)
+			}
+			if name == "postgres" {
+				returning := db.TrackWrites(t.Context())
+				if _, err := db.Table("dbtest_servers").On(conn.Writer()).UpdateReturning[[]string](returning, db.Values{"name": "returned"}); err != nil {
+					t.Fatal(err)
+				}
+				if got := server(t, returning, conn); got != "returned" {
+					t.Errorf("a sticky read after a returning write through Writer() read %q, want the write URL's updated row", got)
+				}
 			}
 			if got := server(t, t.Context(), open(t, urls["base"])); got != "base" {
 				t.Errorf("the write changed the base URL's database to %q, want it unchanged", got)
@@ -390,7 +400,7 @@ func TestMigratorAndSchemaReadFromTheWriter(t *testing.T) {
 func TestWriterHelperUsesContextConnection(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
 		ctx := conn.Context(t.Context())
-		count, err := db.Table("dbtest_users").On(db.Writer(ctx)).Count(ctx)
+		count, err := db.Table("dbtest_users").Count(db.Writer(ctx))
 		if err != nil || count == 0 {
 			t.Fatalf("db.Writer(ctx) Count = (%d, %v), want non-zero and nil error", count, err)
 		}

@@ -114,13 +114,29 @@ import (
 // element type's fields and relations are the model's, at their index in
 // the element.
 type schema struct {
+	typ    reflect.Type
 	name   string
 	table  string
 	fields []field
-	key    field
+	// fieldByColumn maps unqualified column names to their index in fields.
+	fieldByColumn map[string]int
+	// columnNames are the model's unqualified column names in field order,
+	// clipped so append never mutates the shared backing array.
+	columnNames []string
+	// columns are the model's table-qualified column names in field order
+	// (such as "posts.id", "posts.title"), clipped for the same reason.
+	columns []string
+	// baseQuery is db.Table(table).Select(columns...), immutable and reused as
+	// the starting query for reads.
+	baseQuery *db.Query
+	// returningQuery is db.Table(table).Select(columnNames...), immutable and
+	// reused for InsertReturningInto.
+	returningQuery *db.Query
+	key            field
 	// createdAt and updatedAt are the timestamp fields, or nil.
 	createdAt, updatedAt *field
 	relations            []*relation
+	relationByName       map[string]*relation
 	// embeds are the fields tagged db:",embed", which span several columns.
 	embeds []embed
 	// model is the model's type: the type itself, or the model an element
@@ -131,6 +147,12 @@ type schema struct {
 	// routeColumn is the column a RouteKeyName method names, or "" for the
 	// ID.
 	routeColumn string
+
+	rowSliceOnce       sync.Once
+	rowSliceType       reflect.Type
+	parentRowSliceOnce sync.Once
+	parentRowSliceType reflect.Type
+	parentFieldIdx     int
 }
 
 // A joinRow is the field of an element type, tagged model:"join", that
@@ -237,7 +259,7 @@ func readSchema(t reflect.Type) *schema {
 		panic(fmt.Sprintf("model: a model is a struct with an ID field, but %s is a %s", t, t.Kind()))
 	}
 
-	s := &schema{name: t.Name(), table: db.TableName(t.Name()), model: t}
+	s := &schema{typ: t, name: t.Name(), table: db.TableName(t.Name()), model: t}
 	embedded, join, isElement := elementOf(t)
 	if isElement {
 		s.name, s.table, s.model = embedded.Type.Name(), db.TableName(embedded.Type.Name()), embedded.Type
@@ -283,20 +305,42 @@ func readSchema(t reflect.Type) *schema {
 	if s.key.Index == nil {
 		panic(fmt.Sprintf("model: a model's key is its ID field, but %s has no ID column", t))
 	}
+	s.columnNames = make([]string, len(s.fields))
+	s.columns = make([]string, len(s.fields))
+	s.fieldByColumn = make(map[string]int, len(s.fields))
+	for i, f := range s.fields {
+		s.columnNames[i] = f.Column
+		s.columns[i] = s.table + "." + f.Column
+		s.fieldByColumn[f.Column] = i
+	}
+	s.columnNames = slices.Clip(s.columnNames)
+	s.columns = slices.Clip(s.columns)
+	s.baseQuery = db.Table(s.table).Select(s.columns...)
+	s.returningQuery = db.Table(s.table).Select(s.columnNames...)
+	s.parentFieldIdx = 1
+	if s.join != nil {
+		s.parentFieldIdx += len(s.join.fields)
+	}
 	s.routeColumn = routeColumn(t, s)
 	if !isElement {
 		s.relations = relationsOf(t)
-		return s
-	}
-	for _, r := range relationsOf(embedded.Type) {
-		promoted := *r
-		promoted.index = slices.Concat(embedded.Index, r.index)
-		promoted.aggregates = nil
-		for _, a := range r.aggregates {
-			a.index = slices.Concat(embedded.Index, a.index)
-			promoted.aggregates = append(promoted.aggregates, a)
+	} else {
+		for _, r := range relationsOf(embedded.Type) {
+			promoted := *r
+			promoted.index = slices.Concat(embedded.Index, r.index)
+			promoted.aggregates = nil
+			for _, a := range r.aggregates {
+				a.index = slices.Concat(embedded.Index, a.index)
+				promoted.aggregates = append(promoted.aggregates, a)
+			}
+			s.relations = append(s.relations, &promoted)
 		}
-		s.relations = append(s.relations, &promoted)
+	}
+	if len(s.relations) > 0 {
+		s.relationByName = make(map[string]*relation, len(s.relations))
+		for _, r := range s.relations {
+			s.relationByName[r.name] = r
+		}
 	}
 
 	return s
@@ -356,6 +400,27 @@ func (s *schema) rowType(t reflect.Type, extra ...reflect.StructField) reflect.T
 	return reflect.StructOf(append(fields, extra...))
 }
 
+var parentRowField = reflect.StructField{Name: "LaravelParent", Type: reflect.TypeFor[any](), Tag: `db:"laravel_parent"`}
+
+// cachedRowSliceType returns []rowType(s.typ), constructed once per schema.
+func (s *schema) cachedRowSliceType() reflect.Type {
+	s.rowSliceOnce.Do(func() {
+		s.rowSliceType = reflect.SliceOf(s.rowType(s.typ))
+	})
+
+	return s.rowSliceType
+}
+
+// cachedParentRowSliceType returns []rowType(s.typ, parentRowField), constructed
+// once per schema.
+func (s *schema) cachedParentRowSliceType() reflect.Type {
+	s.parentRowSliceOnce.Do(func() {
+		s.parentRowSliceType = reflect.SliceOf(s.rowType(s.typ, parentRowField))
+	})
+
+	return s.parentRowSliceType
+}
+
 // fromRow returns the model that row, a value of a rowType, holds, with its
 // join row filled in.
 func (s *schema) fromRow(row reflect.Value) reflect.Value {
@@ -373,8 +438,8 @@ func (s *schema) fromRow(row reflect.Value) reflect.Value {
 // lookup returns the model's field for column, and false when it has
 // none.
 func (s *schema) lookup(column string) (field, bool) {
-	i := slices.IndexFunc(s.fields, func(f field) bool { return f.Column == column })
-	if i < 0 {
+	i, ok := s.fieldByColumn[column]
+	if !ok {
 		return field{}, false
 	}
 
@@ -412,6 +477,13 @@ func (s *schema) column(column string) string {
 	} else if table != s.table {
 		return column + path
 	}
+	if i, ok := s.fieldByColumn[name]; ok {
+		if !json {
+			return s.columns[i]
+		}
+
+		return s.columns[i] + path
+	}
 	s.field(name)
 
 	return s.table + "." + name + path
@@ -427,10 +499,35 @@ func jsonColumn(column string) string {
 
 // parse converts text from a URL to a value of type t, as a column's field
 // holds it. It reports false when the text doesn't parse.
+var (
+	int64Type  = reflect.TypeFor[int64]()
+	intType    = reflect.TypeFor[int]()
+	uint64Type = reflect.TypeFor[uint64]()
+	uintType   = reflect.TypeFor[uint]()
+	stringType = reflect.TypeFor[string]()
+)
+
 func parse(t reflect.Type, key string) (any, bool) {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
+	switch t {
+	case int64Type:
+		n, err := strconv.ParseInt(key, 10, 64)
+		return n, err == nil
+	case intType:
+		n, err := strconv.ParseInt(key, 10, strconv.IntSize)
+		return int(n), err == nil
+	case stringType:
+		return key, true
+	case uint64Type:
+		n, err := strconv.ParseUint(key, 10, 64)
+		return n, err == nil
+	case uintType:
+		n, err := strconv.ParseUint(key, 10, strconv.IntSize)
+		return uint(n), err == nil
+	}
+
 	ptr := reflect.New(t)
 	if text, ok := ptr.Interface().(encoding.TextUnmarshaler); ok {
 		err := text.UnmarshalText([]byte(key))
@@ -477,8 +574,17 @@ func stamp(v reflect.Value, f *field, at time.Time, onlyZero bool) {
 		return
 	}
 	if f.typ == timeType {
-		target.Set(reflect.ValueOf(at))
+		if target.CanAddr() {
+			*target.Addr().Interface().(*time.Time) = at
+		} else {
+			target.Set(reflect.ValueOf(at))
+		}
 	} else {
-		target.Set(reflect.ValueOf(&at))
+		if target.CanAddr() {
+			t := at
+			*target.Addr().Interface().(**time.Time) = &t
+		} else {
+			target.Set(reflect.ValueOf(&at))
+		}
 	}
 }

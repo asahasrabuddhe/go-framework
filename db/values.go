@@ -33,64 +33,78 @@ func (c clock) value(ctx context.Context) any {
 
 // bound returns the values a statement binds, each as bind converts it.
 func (d *DB) bound(ctx context.Context, args []any) ([]any, error) {
-	bound := make([]any, len(args))
+	if len(args) == 0 {
+		return nil, nil
+	}
+	var out []any
 	for i, arg := range args {
-		var err error
-		if bound[i], err = d.bind(ctx, arg); err != nil {
+		v, changed, err := d.bindArg(ctx, arg)
+		if err != nil {
 			return nil, err
 		}
+		if changed && out == nil {
+			out = make([]any, len(args))
+			copy(out[:i], args[:i])
+		}
+		if out != nil {
+			out[i] = v
+		}
+	}
+	if out == nil {
+		return args, nil
 	}
 
-	return bound, nil
+	return out, nil
 }
 
-// bind returns the value the database receives for arg: a clock's time, a
-// time as bindTime writes it, a [crypt.Encrypted]'s ciphertext, and a
-// [textual] value's text. A nil pointer to an encrypted or textual value is
-// NULL. Every other value is database/sql's to convert.
-func (d *DB) bind(ctx context.Context, arg any) (any, error) {
+// bindArg converts arg for database binding and reports whether the value changed.
+func (d *DB) bindArg(ctx context.Context, arg any) (any, bool, error) {
 	switch v := arg.(type) {
-	case nil:
-		return nil, nil
+	case nil, string, int64, int, int32, int16, int8,
+		uint64, uint, uint32, uint16, uint8,
+		bool, float64, float32, []byte:
+		return arg, false, nil
 	case clock:
-		return d.bind(ctx, v.value(ctx))
+		val, _, err := d.bindArg(ctx, v.value(ctx))
+		return val, true, err
 	case time.Time:
-		return d.bindTime(v), nil
+		return d.bindTime(v), true, nil
 	case *time.Time:
 		if v == nil {
-			return nil, nil
+			return nil, true, nil
 		}
-		return d.bindTime(*v), nil
+		return d.bindTime(*v), true, nil
 	case sql.NullTime:
 		if !v.Valid {
-			return nil, nil
+			return nil, true, nil
 		}
-		return d.bindTime(v.Time), nil
+		return d.bindTime(v.Time), true, nil
 	case encryptedValue:
 		if rv := reflect.ValueOf(arg); rv.Kind() == reflect.Pointer && rv.IsNil() {
-			return nil, nil
+			return nil, true, nil
 		}
 		if d.encrypter == nil {
-			return nil, errNoEncrypter
+			return nil, true, errNoEncrypter
 		}
-		return v.Encrypt(d.encrypter)
+		enc, err := v.Encrypt(d.encrypter)
+		return enc, true, err
 	}
 
 	v := reflect.ValueOf(arg)
 	if v.Kind() == reflect.Pointer && textual(v.Type().Elem()) {
 		if v.IsNil() {
-			return nil, nil
+			return nil, true, nil
 		}
 		v = v.Elem()
 	} else if !textual(v.Type()) {
-		return arg, nil
+		return arg, false, nil
 	}
 	text, err := v.Interface().(encoding.TextMarshaler).MarshalText()
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
-	return string(text), nil
+	return string(text), true, nil
 }
 
 // bindTime truncates t to the connection's precision, so the database
@@ -233,23 +247,61 @@ func (d *DB) readEncrypted(dst reflect.Value, src any) error {
 	return dst.Addr().Interface().(encryptedColumn).Decrypt(d.encrypter, payload)
 }
 
+// decodeSQLiteTime reads a time value returned by the SQLite driver.
+func decodeSQLiteTime(src any) (time.Time, error) {
+	switch src := src.(type) {
+	case time.Time:
+		return src, nil
+	case string:
+		return parseSQLiteTime(src)
+	case []byte:
+		return parseSQLiteTime(string(src))
+	default:
+		return time.Time{}, fmt.Errorf("db: a time column holds a time or text, but this one holds a %T", src)
+	}
+}
+
+type sqliteTimeScanner struct {
+	dst *time.Time
+}
+
+func (s *sqliteTimeScanner) Scan(src any) error {
+	if src == nil {
+		return fmt.Errorf("db: the column is NULL, which a time.Time can't hold: declare the field as a *time.Time")
+	}
+	t, err := decodeSQLiteTime(src)
+	if err != nil {
+		return err
+	}
+	*s.dst = t
+
+	return nil
+}
+
+type sqliteTimePtrScanner struct {
+	dst **time.Time
+}
+
+func (s *sqliteTimePtrScanner) Scan(src any) error {
+	if src == nil {
+		*s.dst = nil
+		return nil
+	}
+	t, err := decodeSQLiteTime(src)
+	if err != nil {
+		return err
+	}
+	*s.dst = &t
+
+	return nil
+}
+
 // readSQLiteTime reads a time on SQLite. The driver reads a column declared
 // as a date or time as a time, but an expression, such as
 // max(published_at), has no declared type, so it reads the text that SQLite
 // stores.
 func readSQLiteTime(dst reflect.Value, src any) error {
-	var t time.Time
-	var err error
-	switch src := src.(type) {
-	case time.Time:
-		t = src
-	case string:
-		t, err = parseSQLiteTime(src)
-	case []byte:
-		t, err = parseSQLiteTime(string(src))
-	default:
-		return fmt.Errorf("db: a time column holds a time or text, but this one holds a %T", src)
-	}
+	t, err := decodeSQLiteTime(src)
 	if err != nil {
 		return err
 	}
@@ -261,9 +313,9 @@ func readSQLiteTime(dst reflect.Value, src any) error {
 // sqliteTimeLayouts are the formats SQLite's date and time functions and
 // the driver write.
 var sqliteTimeLayouts = []string{
+	"2006-01-02 15:04:05.999999999",
 	"2006-01-02 15:04:05.999999999Z07:00",
 	"2006-01-02T15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05.999999999",
 	"2006-01-02T15:04:05.999999999",
 	"2006-01-02 15:04",
 	"2006-01-02T15:04",

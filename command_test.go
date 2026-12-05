@@ -83,13 +83,13 @@ func TestRouteListPrintsATable(t *testing.T) {
 	}
 
 	want := "" +
-		"Method    URI                                   Name            Handler\n" +
-		"GET|HEAD  /up                                                   health check\n" +
-		"GET|HEAD  /users/{user}                         users.show      go.laravel.com.show\n" +
-		"POST      /api/orders                                           go.laravel.com.show\n" +
-		"ANY       /api/{fallback...}                                    go.laravel.com.notFound\n" +
-		"ANY       /storage/private/local/{fallback...}  storage.local   go.laravel.com.mountedDisk.serve\n" +
-		"ANY       /storage/{fallback...}                storage.public  go.laravel.com.mountedDisk.serve\n"
+		"Method        URI                               Name            Handler\n" +
+		"GET|HEAD      /up                                               health check\n" +
+		"GET|HEAD      /users/{user}                     users.show      go.laravel.com.show\n" +
+		"POST          /api/orders                                       go.laravel.com.show\n" +
+		"GET|HEAD|PUT  /storage/private/local/{path...}  storage.local   go.laravel.com.mountedDisk.serve\n" +
+		"GET|HEAD|PUT  /storage/{path...}                storage.public  go.laravel.com.mountedDisk.serve\n" +
+		"GET|HEAD      /api/{fallback...}                                go.laravel.com.notFound\n"
 	if stdout != want {
 		t.Errorf("route:list printed:\n%s\nwant:\n%s", stdout, want)
 	}
@@ -104,7 +104,7 @@ func TestRouteListFiltersAndPrintsJSON(t *testing.T) {
 	}
 
 	want := `[{"domain":"","methods":["POST"],"uri":"/api/orders","name":"","handler":"go.laravel.com.show","middleware":[]},` +
-		`{"domain":"","methods":[],"uri":"/api/{fallback...}","name":"","handler":"go.laravel.com.notFound","middleware":[]}]` + "\n"
+		`{"domain":"","methods":["GET","HEAD"],"uri":"/api/{fallback...}","name":"","handler":"go.laravel.com.notFound","middleware":[]}]` + "\n"
 	if stdout != want {
 		t.Errorf("route:list --json printed %s, want %s", stdout, want)
 	}
@@ -179,13 +179,13 @@ func TestRouteListFiltersByMethodAndName(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"--method=post"}, "/api/orders,/api/{fallback...},/storage/private/local/{fallback...},/storage/{fallback...}"},
-		{[]string{"--method=HEAD"}, "/up,/users/{user},/api/{fallback...},/storage/private/local/{fallback...},/storage/{fallback...}"},
+		{[]string{"--method=post"}, "/api/orders"},
+		{[]string{"--method=HEAD"}, "/up,/users/{user},/storage/private/local/{path...},/storage/{path...},/api/{fallback...}"},
 		{[]string{"--name=users"}, "/users/{user}"},
 		{[]string{"--name=users", "--method=POST"}, ""},
 		{[]string{"--handler=notFound"}, "/api/{fallback...}"},
 		{[]string{"-name", "users"}, "/users/{user}"},
-		{[]string{"-method=post"}, "/api/orders,/api/{fallback...},/storage/private/local/{fallback...},/storage/{fallback...}"},
+		{[]string{"-method=post"}, "/api/orders"},
 	} {
 		stdout, _, err := runCommand(t, app, append([]string{"route:list", "--json"}, test.args...)...)
 		if err != nil {
@@ -369,7 +369,7 @@ func TestHelpDescribesTheCommands(t *testing.T) {
 		stdout, _, err := runCommand(t, app, args...)
 		if err != nil || !strings.HasPrefix(stdout, "Laravel for Go\n\nUsage: app [OPTIONS] <COMMAND>\n") ||
 			!strings.Contains(stdout, "\nOptions:\n  -q, --quiet           Show errors only\n  -v, --verbose         Increase output detail (-v, -vv, -vvv)\n  -n, --no-interaction  Use prompt defaults without asking questions\n  -h, --help            Print help\n") ||
-			!strings.Contains(stdout, "\n  serve                 Serve the application\n  up                    Bring the application out of maintenance mode\n\n cache\n  cache:clear           Clear the application cache\n  cache:prune           Prune expired cache entries\n\n db\n  db:seed               Seed the database\n\n feature\n  feature:purge         Delete stored feature values\n\n key\n  key:generate          Generate an application key\n\n make\n  make:command          Create a command\n  make:job              Create a queued job\n  make:migration        Create a migration\n\n migrate\n  migrate:fresh         Drop all tables and run every migration\n  migrate:status        List migrations and their status\n\n queue\n  queue:clear           Delete all jobs on a queue\n  queue:continue        Continue a paused queue\n  queue:failed          List failed queue jobs\n  queue:flush           Delete failed queue jobs\n  queue:forget          Delete a failed queue job\n  queue:pause           Pause a queue\n  queue:prune-batches   Delete old batches\n  queue:restart         Restart the queue workers\n  queue:retry           Retry failed queue jobs\n  queue:retry-batch     Retry the failed jobs of batches\n  queue:work            Process jobs on the queue\n\n reverb\n  reverb:start          Start the Reverb server\n\n route\n  route:list            List registered routes\n") {
+			!strings.Contains(stdout, "\n  serve                 Serve the application\n\n cache\n  cache:clear           Clear the application cache\n  cache:prune           Prune expired cache entries\n\n db\n  db:seed               Seed the database\n\n feature\n  feature:purge         Delete stored feature values\n\n key\n  key:generate          Generate an application key\n\n make\n  make:command          Create a command\n  make:job              Create a queued job\n  make:migration        Create a migration\n\n migrate\n  migrate:fresh         Drop all tables and run every migration\n  migrate:status        List migrations and their status\n\n queue\n  queue:clear           Delete all jobs on a queue\n  queue:continue        Continue a paused queue\n  queue:failed          List failed queue jobs\n  queue:flush           Delete failed queue jobs\n  queue:forget          Delete a failed queue job\n  queue:pause           Pause a queue\n  queue:prune-batches   Delete old batches\n  queue:restart         Restart the queue workers\n  queue:retry           Retry failed queue jobs\n  queue:retry-batch     Retry the failed jobs of batches\n  queue:work            Process jobs on the queue\n\n reverb\n  reverb:start          Start the Reverb server\n\n route\n  route:list            List registered routes\n") {
 			t.Errorf("%v printed %q with error %v", args, stdout, err)
 		}
 	}

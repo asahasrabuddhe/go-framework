@@ -31,7 +31,7 @@ import (
 func (a *App) buildSchedule(define ...func(ctx context.Context, s *schedule.Schedule)) error {
 	var names []string
 	for _, command := range a.commands("") {
-		names = append(names, command.Name())
+		names = append(append(names, command.Name()), aliases(command)...)
 	}
 
 	a.schedule = schedule.New(schedule.Config{
@@ -62,6 +62,9 @@ func (a *App) buildSchedule(define ...func(ctx context.Context, s *schedule.Sche
 		if define != nil {
 			define(ctx, a.schedule)
 		}
+	}
+	if c := a.schedule.Cache(); c != nil {
+		a.schedule.UseCache(c.Resolve(ctx))
 	}
 
 	return a.schedule.Check()

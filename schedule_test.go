@@ -258,6 +258,30 @@ func TestATaskThatCantRunStopsTheApplication(t *testing.T) {
 	}
 }
 
+func TestACommandIsScheduledByItsAlias(t *testing.T) {
+	cfg := config.Default()
+	cfg.App.Env = config.Testing
+	cfg.App.BasePath = t.TempDir()
+	publish := &aliasedCommand{testCommand{name: "posts:publish", run: func(_ context.Context, c *console.Console) error {
+		c.Line("published")
+		return nil
+	}}, []string{"publish"}}
+	app, err := New(Options{Config: cfg, Commands: []Command{publish}, Schedule: func(_ context.Context, s *schedule.Schedule) {
+		s.Command("publish").SendOutputTo("publish.log")
+	}})
+	if err != nil {
+		t.Fatalf("New returned %v, want the alias scheduled as the command runs by it", err)
+	}
+	t.Cleanup(func() { app.Close() })
+
+	if stdout, stderr, err := callCommand(t, app, "schedule:run"); err != nil {
+		t.Fatalf("schedule:run returned %v:\n%s%s", err, stdout, stderr)
+	}
+	if written, _ := os.ReadFile(filepath.Join(cfg.App.BasePath, "publish.log")); string(written) != "published\n" {
+		t.Errorf("the command's output file holds %q", written)
+	}
+}
+
 func TestScheduleWorkSerializesOutputAcrossOverlappingMinutes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var runs atomic.Int32

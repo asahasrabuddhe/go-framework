@@ -161,6 +161,7 @@ func TestFromEnv(t *testing.T) {
 		"SESSION_SAME_SITE":            "Strict",
 		"DATABASE_URL":                 "postgres://orders@db.internal/orders",
 		"DB_MAX_CONNECTIONS":           "25",
+		"DB_STICKY":                    "false",
 		"DB_TIME_PRECISION":            "3",
 		"CACHE_STORE":                  "Database",
 		"DB_CACHE_CONNECTION":          "cache",
@@ -292,7 +293,7 @@ func TestFromEnv(t *testing.T) {
 			Secure:        config.SecureNever,
 			SameSite:      http.SameSiteStrictMode,
 		},
-		Database: config.Database{URL: "postgres://orders@db.internal/orders", MaxConnections: 25, TimePrecision: time.Millisecond},
+		Database: config.Database{URL: "postgres://orders@db.internal/orders", MaxConnections: 25, Sticky: config.NeverSticky, TimePrecision: time.Millisecond},
 		Cache: config.Cache{
 			Store: "database", Connection: "cache", Prefix: "caf_orders_eu_cache_", Table: "app_cache", LockConnection: "locks", LockTable: "app_cache_locks",
 			RedisConnection: "values", RedisLockConnection: "locks", FailoverStores: []string{"redis", "database"},

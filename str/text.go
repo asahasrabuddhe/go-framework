@@ -326,7 +326,7 @@ func WordWrap(s string, width int) string {
 		for j, word := range strings.Split(line, " ") {
 			wordLength := utf8.RuneCountInString(word)
 			if j > 0 {
-				if length+1+wordLength > width {
+				if length > 0 && length+1+wordLength > width {
 					wrapped.WriteByte('\n')
 					length = 0
 				} else {

@@ -89,13 +89,24 @@ func (r *Request) Validate[T any]() (T, error) {
 }
 
 // ValidateInto binds and validates request body input into the struct pointed
-// to by dst. Use ValidateInto when the form struct carries pre-populated
-// fields, such as a loaded model used by Authorize or Rules.
+// to by dst. When fields are passed, they validate dst in place of a Rules
+// method, so a handler can validate an inline struct or pass handler-loaded
+// state directly into rules:
+//
+//	var form struct {
+//		Name string `json:"name"`
+//	}
+//	err := r.ValidateInto(&form,
+//		rule.Field(&form.Name, rule.Required, rule.Max(255)),
+//	)
+//
+// Without fields, ValidateInto runs dst's Rules method, which is useful when a
+// form struct carries pre-populated fields for Authorize or Rules.
 //
 // ValidateInto panics if dst is not a non-nil pointer to a struct or if a rule
 // names a field that the struct does not declare.
-func (r *Request) ValidateInto(dst any) error {
-	return r.ValidateInInto("", dst)
+func (r *Request) ValidateInto(dst any, fields ...validation.FieldRules) error {
+	return r.ValidateInInto("", dst, fields...)
 }
 
 // ValidateIn works like [Request.Validate] and stores validation errors under
@@ -112,7 +123,7 @@ func (r *Request) ValidateIn[T any](bag string) (T, error) {
 
 // ValidateInInto works like [Request.ValidateInto] and stores validation
 // errors under the named error bag.
-func (r *Request) ValidateInInto(bag string, dst any) error {
+func (r *Request) ValidateInInto(bag string, dst any, fields ...validation.FieldRules) error {
 	target := reflect.ValueOf(dst)
 	if target.Kind() != reflect.Pointer || target.IsNil() || target.Elem().Kind() != reflect.Struct {
 		panic(fmt.Sprintf("web: Validate needs a non-nil pointer to a struct, not %T", dst))
@@ -125,7 +136,7 @@ func (r *Request) ValidateInInto(bag string, dst any) error {
 		return err
 	}
 
-	return r.check(dst, true)
+	return r.check(dst, true, fields)
 }
 
 var authorizeType = reflect.TypeFor[interface{ Authorize(r *Request) error }]()
@@ -461,10 +472,11 @@ func (r *Request) Query[T any]() (T, error) {
 //		return web.Fail(err)
 //	}
 //
-// If dst implements Authorize(r *web.Request) error, QueryInto calls it first.
+// When fields are passed, they validate dst in place of a Rules method. If dst
+// implements Authorize(r *web.Request) error, QueryInto calls it first.
 // QueryInto panics if dst is not a non-nil pointer to a struct or if a rule
 // names a field that the struct does not declare.
-func (r *Request) QueryInto(dst any) error {
+func (r *Request) QueryInto(dst any, fields ...validation.FieldRules) error {
 	target := reflect.ValueOf(dst)
 	if target.Kind() != reflect.Pointer || target.IsNil() || target.Elem().Kind() != reflect.Struct {
 		panic(fmt.Sprintf("web: Query needs a non-nil pointer to a struct, not %T", dst))
@@ -482,13 +494,13 @@ func (r *Request) QueryInto(dst any) error {
 	}
 
 	elem := target.Elem()
-	fields := dot.Fields(elem.Type())
-	defaults := snapshotFields(elem, fields)
+	fieldsList := dot.Fields(elem.Type())
+	defaults := snapshotFields(elem, fieldsList)
 
-	b := binder{failed: map[jsontext.Pointer]validation.Failure{}, preserveDefaults: true}
-	b.decode(elem, query, "")
+	b := binder{failed: newBindFailures(), preserveDefaults: true}
+	b.decode(elem, query)
 
-	failed, tracker, err := r.validateQuery(dst, query, b.failed)
+	failed, tracker, err := r.validateQuery(dst, query, b.failed.entries, fields)
 	if err != nil {
 		return err
 	}
@@ -502,7 +514,7 @@ func (r *Request) QueryInto(dst any) error {
 	// cross-field checks (such as LTE, AfterOrEqual, and Different) evaluate
 	// against the final values, including defaults held by omitted fields.
 	firstSeen := map[string][]validation.FieldError{}
-	bindingFailed := failingTopPointers(b.failed, fields)
+	bindingFailed := failingTopPointers(b.failed.entries, fieldsList)
 
 	stripped := maps.Clone(query)
 	dropped := map[string]bool{}
@@ -512,14 +524,14 @@ func (r *Request) QueryInto(dst any) error {
 	for {
 		newlyDropped := false
 		var candidates []string
-		for name := range failingTopFields(current, fields) {
+		for name := range failingTopFields(current, fieldsList) {
 			if _, present := stripped[name]; present {
 				candidates = append(candidates, name)
 			}
 		}
 		slices.Sort(candidates)
-		for _, name := range selectQueryDrops(candidates, bindingFailed, currentTracker.Deps, currentTracker.Implicit, fields) {
-			recordFirstErrorsFor(firstSeen, current, fields, name)
+		for _, name := range selectQueryDrops(candidates, bindingFailed, currentTracker.Deps, currentTracker.Implicit, fieldsList) {
+			recordFirstErrorsFor(firstSeen, current, fieldsList, name)
 			delete(stripped, name)
 			delete(bindingFailed, name)
 			dropped[name] = true
@@ -535,7 +547,7 @@ func (r *Request) QueryInto(dst any) error {
 					continue
 				}
 				for _, otherPath := range others {
-					top := topFieldName(otherPath, fields)
+					top := topFieldName(otherPath, fieldsList)
 					if _, present := stripped[top]; present {
 						if _, recorded := firstSeen[top]; !recorded {
 							firstSeen[top] = []validation.FieldError{fe}
@@ -580,8 +592,8 @@ func (r *Request) QueryInto(dst any) error {
 			break
 		}
 
-		restoreFields(elem, fields, defaults, dropped)
-		current, currentTracker, err = r.validateQuery(dst, stripped, nil)
+		restoreFields(elem, fieldsList, defaults, dropped)
+		current, currentTracker, err = r.validateQuery(dst, stripped, nil, fields)
 		if err != nil {
 			return err
 		}
@@ -593,7 +605,7 @@ func (r *Request) QueryInto(dst any) error {
 	var strict validation.Errors
 	seenTop := map[string]bool{}
 	for _, fe := range current {
-		top := topFieldName(fe.Field, fields)
+		top := topFieldName(fe.Field, fieldsList)
 		if seenTop[top] {
 			continue
 		}
@@ -616,7 +628,7 @@ func (r *Request) QueryInto(dst any) error {
 	return &Error{Status: http.StatusBadRequest, Message: invalid.Error(), Err: invalid}
 }
 
-func (r *Request) validateQuery(dst any, data map[string]any, invalid map[jsontext.Pointer]validation.Failure) (validation.Errors, *querycheck.Tracker, error) {
+func (r *Request) validateQuery(dst any, data map[string]any, invalid map[jsontext.Pointer]validation.Failure, fields []validation.FieldRules) (validation.Errors, *querycheck.Tracker, error) {
 	ctx, tracker := querycheck.With(r.Context())
 	failed, err := validation.Validator{}.Validate(ctx, validation.Input{
 		Data:               data,
@@ -624,6 +636,7 @@ func (r *Request) validateQuery(dst any, data map[string]any, invalid map[jsonte
 		Invalid:            invalid,
 		DefaultsFromTarget: true,
 		RuleResolver:       requestRuleResolver{r},
+		Fields:             fields,
 	})
 
 	return failed, tracker, err
@@ -824,9 +837,9 @@ func InvalidErrors(fields validation.Errors) *Response {
 }
 
 // check binds body input into dst and, when validate is true, runs dst's
-// rules, and reports every problem as one InputError. Without validate, it
-// checks only that the input fits dst.
-func (r *Request) check(dst any, validate bool) error {
+// rules (or explicit fields), and reports every problem as one InputError.
+// Without validate, it checks only that the input fits dst.
+func (r *Request) check(dst any, validate bool, fields []validation.FieldRules) error {
 	if err := r.ParseInput(); err != nil {
 		return err
 	}
@@ -842,9 +855,16 @@ func (r *Request) check(dst any, validate bool) error {
 	checkBindSchema(target.Elem().Type())
 
 	in := r.state.input
-	data, mixed := shaped(in.data, in.files)
-	b := binder{files: in.files, mixed: mixed, failed: map[jsontext.Pointer]validation.Failure{}, numberText: in.numberText}
-	b.decode(target.Elem(), data, "")
+	// ParseInput leaves nil for requests without a body to avoid allocating
+	// on GET routes, while validation treats a nil Data map as direct struct
+	// validation without request input.
+	raw := in.data
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	data, mixed := shaped(raw, in.files)
+	b := binder{files: in.files, mixed: mixed, failed: newBindFailures(), numberText: in.numberText}
+	b.decode(target.Elem(), data)
 
 	files := make(map[jsontext.Pointer][]validation.File, len(in.files))
 	for path, uploads := range in.files {
@@ -854,12 +874,13 @@ func (r *Request) check(dst any, validate bool) error {
 	}
 
 	input := validation.Input{
-		Data:         in.data,
+		Data:         raw,
 		Files:        files,
 		Target:       dst,
-		Invalid:      b.failed,
+		Invalid:      b.failed.entries,
 		NumberText:   in.numberText,
 		RuleResolver: requestRuleResolver{r},
+		Fields:       fields,
 	}
 	var failed validation.Errors
 	if !validate {

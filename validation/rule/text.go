@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.laravel.com/date"
@@ -39,12 +40,21 @@ var (
 		return ok
 	}}
 	// Alpha requires text containing only Unicode letters and marks.
-	Alpha = matching("alpha", regexp.MustCompile(`^[\pL\pM]+$`))
+	Alpha = Check{name: "alpha", passes: func(f validation.Field) bool {
+		text, ok := textOf(f)
+		return ok && isAlpha(text)
+	}}
 	// AlphaNum requires text containing only Unicode letters, marks, and digits.
-	AlphaNum = matching("alpha_num", regexp.MustCompile(`^[\pL\pM\pN]+$`))
+	AlphaNum = Check{name: "alpha_num", passes: func(f validation.Field) bool {
+		text, ok := textOf(f)
+		return ok && isAlphaNum(text)
+	}}
 	// AlphaDash requires text containing only Unicode letters, marks, digits,
 	// hyphens, and underscores.
-	AlphaDash = matching("alpha_dash", regexp.MustCompile(`^[\pL\pM\pN_-]+$`))
+	AlphaDash = Check{name: "alpha_dash", passes: func(f validation.Field) bool {
+		text, ok := textOf(f)
+		return ok && isAlphaDash(text)
+	}}
 	// ASCII requires text containing only 7-bit ASCII characters.
 	ASCII = Check{name: "ascii", passes: func(f validation.Field) bool {
 		text, ok := stringValue(f.Value)
@@ -77,6 +87,9 @@ var (
 // must share one type, so pass a typed slice such as []string rather than
 // []any.
 func In[T Scalar](values ...T) Check {
+	if ss, ok := any(values).([]string); ok {
+		return Check{name: "in", stringListOp: stringListIn, stringList: ss}
+	}
 	allowed := scalarTargets(values)
 
 	return Check{name: "in", passes: func(f validation.Field) bool {
@@ -87,11 +100,113 @@ func In[T Scalar](values ...T) Check {
 // NotIn requires the field not to equal any of values. For a list or map
 // field, none of its elements may equal any of values.
 func NotIn[T Scalar](values ...T) Check {
+	if ss, ok := any(values).([]string); ok {
+		return Check{name: "not_in", stringListOp: stringListNotIn, stringList: ss}
+	}
 	forbidden := scalarTargets(values)
 
 	return Check{name: "not_in", passes: func(f validation.Field) bool {
 		return everyItem(f, func(item validation.Field) bool { return !chosen(forbidden, item) })
 	}}
+}
+
+func (c Check) checkStringList(f validation.Field) bool {
+	if c.stringListOp == stringListIn {
+		if f.Empty() {
+			return false
+		}
+		if s, ok := f.Value.(string); ok {
+			return slices.Contains(c.stringList, s)
+		}
+		return everyItem(f, func(item validation.Field) bool {
+			return chosenString(c.stringList, item)
+		})
+	}
+	if s, ok := f.Value.(string); ok {
+		return !slices.Contains(c.stringList, s)
+	}
+
+	return everyItem(f, func(item validation.Field) bool {
+		return !chosenString(c.stringList, item)
+	})
+}
+
+func chosenString(values []string, f validation.Field) bool {
+	if s, ok := f.Value.(string); ok {
+		return slices.Contains(values, s)
+	}
+	targets := make([]scalarTarget, len(values))
+	for i, v := range values {
+		targets[i] = scalarTarget{text: v, isString: true}
+	}
+
+	return chosen(targets, f)
+}
+
+func isAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if !unicode.IsLetter(r) && !unicode.IsMark(r) {
+					return false
+				}
+			}
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isAlphaNum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r) {
+					return false
+				}
+			}
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isAlphaDash(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r) && r != '-' && r != '_' {
+					return false
+				}
+			}
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Same requires the field to equal the field pointed to by other.

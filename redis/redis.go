@@ -1,18 +1,18 @@
 // Package redis manages an application's Redis connections and provides
 // Redis-backed cache and session stores built on [github.com/redis/go-redis/v9].
 //
-// Call [Default] to get the client for the application's default connection, or
+// Call [From] to get the client for the application's default connection, or
 // [Connection] to get another named connection from the context of a request,
 // job, command, or test:
 //
-//	views, err := redis.Default(r).Incr(r, "post:42:views").Result()
+//	views, err := redis.From(r).Incr(r, "post:42:views").Result()
 //	if err != nil {
 //		return web.Fail(err)
 //	}
 //
 // The returned [Client] supports all Redis commands, pipelines, Lua scripts,
 // and pub/sub subscriptions. To register or remove connections at runtime, read
-// the application's [Connections] registry with [From].
+// the application's [Connections] registry with [Manager].
 //
 // This package also provides [CacheStore] and [SessionStore] for storing
 // application cache entries, distributed locks, and user sessions in Redis.
@@ -147,7 +147,7 @@ func (c *Connections) Client(name string) (Client, error) {
 // Add registers a named connection or replaces an existing one, such as a
 // connection whose URL your application loads from the database:
 //
-//	redis.From(ctx).Add("reports", config.RedisConnection{URL: url})
+//	redis.Manager(ctx).Add("reports", config.RedisConnection{URL: url})
 //
 // Later calls to [Connections.Client] for name return a client for the new
 // server. Any client returned before the replacement stays open until
@@ -196,24 +196,24 @@ type application interface {
 	Redis() *Connections
 }
 
-// From returns the [Connections] registry for the application attached to ctx.
-// Use it when you need to add or remove connections dynamically with
-// [Connections.Add] or [Connections.Remove].
+// From returns the [Client] for the application's "default" Redis connection,
+// matching Connection(ctx, "default"):
 //
-// From panics if ctx does not carry an application scope.
-func From(ctx context.Context) *Connections {
-	return scope.Get[application](ctx, "redis.From").Redis()
+//	views, err := redis.From(r).Incr(r, "post:42:views").Result()
+//
+// From panics if ctx does not carry an application scope, if no "default"
+// connection is configured, or if its settings are invalid.
+func From(ctx context.Context) Client {
+	return client(ctx, "redis.From", "default")
 }
 
-// Default returns the [Client] for the application's "default" Redis
-// connection, matching Connection(ctx, "default"):
+// Manager returns the [Connections] registry for the application attached to
+// ctx. Use it when you need to add or remove connections dynamically with
+// [Connections.Add] or [Connections.Remove].
 //
-//	views, err := redis.Default(r).Incr(r, "post:42:views").Result()
-//
-// Default panics if ctx does not carry an application scope, if no "default"
-// connection is configured, or if its settings are invalid.
-func Default(ctx context.Context) Client {
-	return client(ctx, "redis.Default", "default")
+// Manager panics if ctx does not carry an application scope.
+func Manager(ctx context.Context) *Connections {
+	return scope.Get[application](ctx, "redis.Manager").Redis()
 }
 
 // Connection returns the [Client] for the named Redis connection configured in

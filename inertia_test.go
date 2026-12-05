@@ -2,6 +2,7 @@ package laravel_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -60,6 +61,72 @@ func inertiaApp(t *testing.T, o inertiaOptions) *webtest.Client {
 func visit(client *webtest.Client) *webtest.Client {
 	return client.WithHeader("X-Inertia", "true").WithHeader("X-Inertia-Version", "v1").WithHeader("X-Requested-With", "XMLHttpRequest").
 		WithHeader("Accept", "text/html, application/xhtml+xml")
+}
+
+func TestInertiaDevToolsRecordsOnlyLocalOptIn(t *testing.T) {
+	const discovery = "X-Inertia-Devtools-Id"
+	for _, tc := range []struct {
+		name    string
+		env     config.Environment
+		enabled bool
+	}{
+		{"opted in", config.Local, true},
+		{"disabled", config.Local, false},
+		{"production", config.Production, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := laraveltest.Config()
+			cfg.App.Env, cfg.Inertia.DevTools = tc.env, tc.enabled
+			app, err := laravel.New(laravel.Options{
+				Config: cfg, Views: testviews.Files, ViewFuncs: testviews.Funcs,
+				Middleware: func(m *laravel.Middleware, _ *config.Config) { m.Web.Append(inertia.Middleware{}) },
+				Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/settings", func(*web.Request) *web.Response {
+						return inertia.Render("Settings", inertia.Props{"profile": map[string]string{"name": "Avery", "api_token": "private-value"}})
+					})
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = app.Close() })
+			request := func(path, remote string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil)
+				r.RemoteAddr = remote
+				r.Header.Set("Authorization", "Bearer private-value")
+				w := httptest.NewRecorder()
+				app.ServeHTTP(w, r)
+				return w
+			}
+			initial := request("/settings", "127.0.0.1:10000")
+			id := initial.Header().Get(discovery)
+			if !tc.enabled || tc.env != config.Local {
+				if id != "" || strings.Contains(initial.Body.String(), "data-inertia-devtools-id") {
+					t.Fatal("DevTools discovery was enabled")
+				}
+				return
+			}
+			if id == "" || !strings.Contains(initial.Body.String(), `data-inertia-devtools-id type="application/json">"`+id+`"`) {
+				t.Fatal("the page did not publish a matching discovery tag and header")
+			}
+			path := "/_inertia/devtools/entries/" + id
+			entry := request(path, "127.0.0.1:10000")
+			var body struct {
+				Props struct {
+					Profile map[string]string `json:"profile"`
+				} `json:"propValues"`
+			}
+			if err := json.Unmarshal(entry.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Code != http.StatusOK || entry.Header().Get(discovery) != "" || body.Props.Profile["name"] != "Avery" || body.Props.Profile["api_token"] != "[REDACTED]" || strings.Contains(entry.Body.String(), "private-value") {
+				t.Fatalf("unexpected DevTools entry: %d %s", entry.Code, entry.Body.String())
+			}
+			if remote := request(path, "192.0.2.4:10000"); remote.Code != http.StatusNotFound {
+				t.Fatalf("remote DevTools request returned %d, want 404", remote.Code)
+			}
+		})
+	}
 }
 
 func TestAFullVisitRendersThePageIntoTheRootView(t *testing.T) {

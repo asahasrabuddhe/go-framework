@@ -222,7 +222,8 @@ func (s *schema) loadAggregate(ctx context.Context, models []reflect.Value, a ag
 		}
 		q = q.Select(k.remote + " as laravel_parent").
 			SelectRaw(expr + " as laravel_value").
-			GroupBy(k.remote)
+			GroupBy(k.remote).
+			Reorder()
 		if err := q.GetInto(ctx, rows.Addr().Interface()); err != nil {
 			return err
 		}

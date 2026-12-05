@@ -181,10 +181,10 @@ func TestViewFuncsContextSurvivesDatabaseQueriesAfterRender(t *testing.T) {
 		Views: fstest.MapFS{
 			"item.html": {Data: []byte(`{{if can (editItem .ID)}}edit{{else}}view{{end}}`)},
 		},
-		ViewFuncs: func(ctx context.Context) template.FuncMap {
+		ViewFuncs: func(context.Context) template.FuncMap {
 			return template.FuncMap{
 				"editItem": func(id int64) auth.Ability[viewUser] {
-					return func(user *viewUser) error {
+					return func(ctx context.Context, user *viewUser) error {
 						allowed, err := db.Table("view_item_editors").
 							Where("item_id", "=", id).
 							Where("user_id", "=", user.ID).

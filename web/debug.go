@@ -16,6 +16,7 @@ import (
 
 	"go.laravel.com/internal/reason"
 	"go.laravel.com/internal/version"
+	"go.laravel.com/vite"
 )
 
 // The debug page is a port of Laravel Classic's exception renderer; see
@@ -43,6 +44,7 @@ type debugPage struct {
 
 	UpstreamStyle, Style template.CSS
 	Script               template.JS
+	Nonce                string
 }
 
 type sourcePanel struct {
@@ -77,6 +79,7 @@ func (k *Kernel) debugErrorPage(r *Request, err error, detail *errorDetail, stat
 		UpstreamStyle: template.CSS(debugUpstreamStyle),
 		Style:         template.CSS(errorStyle),
 		Script:        template.JS(debugScript),
+		Nonce:         vite.CSPNonce(r),
 	}
 
 	base := k.config().App.BasePath

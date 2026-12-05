@@ -162,7 +162,7 @@ func Abbreviate[N Number](n N) string {
 
 func scaled(n, step float64, units []string) string {
 	unit := 0
-	for math.Abs(n) >= step && unit < len(units)-1 {
+	for math.Abs(round(n, 1)) >= step && unit < len(units)-1 {
 		n /= step
 		unit++
 	}

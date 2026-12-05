@@ -128,7 +128,8 @@ func fallback(fallback, value any) any {
 
 // round rounds the number that comes last in args to the number of
 // decimals that may come before it, or to none. Halves round away from
-// zero. A numeric.Decimal rounds exactly, and keeps the decimals it rounds
+// zero, and a negative number that rounds to zero shows as 0, not -0. A
+// numeric.Decimal rounds exactly, and keeps the decimals it rounds
 // to, so 19.5 rounded to 2 decimals shows as 19.50.
 func round(args ...any) (any, error) {
 	if len(args) == 0 || len(args) > 2 {
@@ -153,8 +154,12 @@ func round(args ...any) (any, error) {
 	}
 
 	scale := math.Pow10(places)
+	rounded := math.Round(n*scale) / scale
+	if rounded == 0 {
+		return 0.0, nil
+	}
 
-	return math.Round(n*scale) / scale, nil
+	return rounded, nil
 }
 
 // dump renders a value in Go syntax for debugging, in debug mode only, so

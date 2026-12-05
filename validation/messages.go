@@ -2,51 +2,102 @@ package validation
 
 import (
 	"cmp"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-func (r *run) message(field Field, failure *Failure) string {
-	text := cmp.Or(failure.Message, defaultMessage(failure.Rule, field.Kind()))
-
-	label := field.Label()
-	values := field.positions()
-	values["attribute"], values["Attribute"], values["ATTRIBUTE"] = label, upperFirst(label), strings.ToUpper(label)
-	maps.Copy(values, failure.Replace)
-
-	return replace(text, values)
-}
-
-// positions returns the :index and :position of the list item that holds
-// the field, counted from 0 and from 1, or nothing outside a list.
-func (f Field) positions() map[string]string {
-	values := map[string]string{}
+func (f Field) positionValues() (indexVal, posVal string, ok bool) {
 	for _, star := range f.stars {
 		if index, err := strconv.Atoi(star); err == nil {
-			values["index"], values["position"] = star, strconv.Itoa(index+1)
-			break
+			return star, strconv.Itoa(index + 1), true
 		}
 	}
 
-	return values
+	return "", "", false
 }
 
-// replace fills in each :name placeholder in text with values[name].
-func replace(text string, values map[string]string) string {
-	// The longest placeholder goes first, so :values isn't read as :value.
-	// One pass replaces them all, so a value that holds a placeholder, such
-	// as a key named :values, stays as it is.
-	names := slices.SortedFunc(maps.Keys(values), func(a, b string) int {
-		return cmp.Or(len(b)-len(a), strings.Compare(a, b))
-	})
-	pairs := make([]string, 0, 2*len(names))
-	for _, name := range names {
-		pairs = append(pairs, ":"+name, values[name])
+func (r *run) message(field Field, failure *Failure) string {
+	text := cmp.Or(failure.Message, defaultMessage(failure.Rule, field.Kind()))
+	if strings.IndexByte(text, ':') < 0 {
+		return text
 	}
 
-	return strings.NewReplacer(pairs...).Replace(text)
+	label := field.Label()
+	indexVal, posVal, hasPos := field.positionValues()
+
+	return replaceMessage(text, label, true, indexVal, posVal, hasPos, failure.Replace)
+}
+
+func replacePositions(text, indexVal, posVal string) string {
+	return replaceMessage(text, "", false, indexVal, posVal, true, nil)
+}
+
+// replaceMessage fills in each :name placeholder in text with the matching
+// replacement, giving failure.Replace priority over built-in placeholders
+// (:attribute, :Attribute, :ATTRIBUTE, :index, :position). Longest placeholder
+// match wins at each ':', and replacement values are never re-scanned.
+func replaceMessage(text, label string, hasLabel bool, indexVal, posVal string, hasPos bool, extra map[string]string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(text); {
+		colon := strings.IndexByte(text[i:], ':')
+		if colon < 0 {
+			break
+		}
+		pos := i + colon
+		rest := text[pos+1:]
+		bestLen := -1
+		var bestVal string
+
+		// Check built-in placeholders first; extra overrides on equal length.
+		if hasLabel {
+			if strings.HasPrefix(rest, "attribute") {
+				bestLen = 9
+				bestVal = label
+			} else if strings.HasPrefix(rest, "Attribute") {
+				bestLen = 9
+				bestVal = upperFirst(label)
+			} else if strings.HasPrefix(rest, "ATTRIBUTE") {
+				bestLen = 9
+				bestVal = strings.ToUpper(label)
+			}
+		}
+		if hasPos && bestLen < 8 {
+			if strings.HasPrefix(rest, "position") {
+				bestLen = 8
+				bestVal = posVal
+			} else if bestLen < 5 && strings.HasPrefix(rest, "index") {
+				bestLen = 5
+				bestVal = indexVal
+			}
+		}
+
+		for name, val := range extra {
+			if len(name) >= bestLen && strings.HasPrefix(rest, name) {
+				bestLen = len(name)
+				bestVal = val
+			}
+		}
+
+		if bestLen >= 0 {
+			if b.Len() == 0 {
+				b.Grow(len(text) + 32)
+			}
+			b.WriteString(text[last:pos])
+			b.WriteString(bestVal)
+			i = pos + 1 + bestLen
+			last = i
+		} else {
+			i = pos + 1
+		}
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+
+	return b.String()
 }
 
 func defaultMessage(rule string, kind Kind) string {
@@ -113,6 +164,17 @@ func defaultLabel(path string, segments []string) string {
 }
 
 func isIndex(segment string) bool {
+	if len(segment) == 0 || len(segment) > 20 {
+		return false
+	}
+	for i := range len(segment) {
+		if segment[i] < '0' || segment[i] > '9' {
+			return false
+		}
+	}
+	if len(segment) < 20 {
+		return true
+	}
 	_, err := strconv.ParseUint(segment, 10, 64)
 
 	return err == nil

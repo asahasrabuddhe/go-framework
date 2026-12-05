@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -44,13 +45,16 @@ type Query struct {
 	// with "" for a subquery.
 	joined []string
 	wheres []condition
+	// scope is the active Scope call's floor in wheres, or nil outside Scope.
+	scope *scopeFrame
 	// groups are the columns that GroupBy groups by.
 	groups  []string
 	havings []condition
 	orders  []order
-	// limit is the most rows to read, or nil for every row.
-	limit  *int
-	offset int
+	// limit is the most rows to read when hasLimit is true.
+	limit    int
+	hasLimit bool
+	offset   int
 	// limitPer is the column whose groups limit and offset count, or "" for
 	// every row together.
 	limitPer string
@@ -85,10 +89,7 @@ type selected struct {
 
 // named returns the select list item for column, as Select names it.
 func named(column string) selected {
-	return selected{column, func(conn *DB) (Expr, error) {
-		sql, err := conn.dialect.column(column)
-		return Expr{SQL: sql}, err
-	}}
+	return selected{name: column}
 }
 
 // unnamed returns the select list item for sql, which names no column.
@@ -100,7 +101,15 @@ func unnamed(sql fragment) selected {
 func fragments(columns []selected) []fragment {
 	out := make([]fragment, len(columns))
 	for i, column := range columns {
-		out[i] = column.sql
+		if column.sql != nil {
+			out[i] = column.sql
+		} else {
+			col := column.name
+			out[i] = func(conn *DB) (Expr, error) {
+				sql, err := conn.dialect.column(col)
+				return Expr{SQL: sql}, err
+			}
+		}
 	}
 
 	return out
@@ -118,9 +127,22 @@ func quoted(identifier string) fragment {
 	return func(conn *DB) (Expr, error) { return Expr{SQL: conn.quote(identifier)}, nil }
 }
 
+type condKind uint8
+
+const (
+	condFragment condKind = iota
+	condCompare
+	condIn
+)
+
 type condition struct {
 	boolean string
+	kind    condKind
 	sql     fragment
+	column  string
+	op      string
+	value   any
+	values  []any
 }
 
 // An order sorts the rows by its SQL. For cursor pagination, column and
@@ -179,14 +201,14 @@ func (q *Query) conn(ctx context.Context) *DB {
 
 func (q *Query) clone() *Query {
 	c := *q
-	c.columns = slices.Clone(q.columns)
-	c.joins = slices.Clone(q.joins)
-	c.joined = slices.Clone(q.joined)
-	c.wheres = slices.Clone(q.wheres)
-	c.groups = slices.Clone(q.groups)
-	c.havings = slices.Clone(q.havings)
-	c.orders = slices.Clone(q.orders)
-	c.unions = slices.Clone(q.unions)
+	c.columns = q.columns[:len(q.columns):len(q.columns)]
+	c.joins = q.joins[:len(q.joins):len(q.joins)]
+	c.joined = q.joined[:len(q.joined):len(q.joined)]
+	c.wheres = q.wheres[:len(q.wheres):len(q.wheres)]
+	c.groups = q.groups[:len(q.groups):len(q.groups)]
+	c.havings = q.havings[:len(q.havings):len(q.havings)]
+	c.orders = q.orders[:len(q.orders):len(q.orders)]
+	c.unions = q.unions[:len(q.unions):len(q.unions)]
 
 	return &c
 }
@@ -205,8 +227,13 @@ func (q *Query) fail(err error) *Query {
 // as language"). Without Select, the query reads every column (*).
 func (q *Query) Select(columns ...string) *Query {
 	c := q.clone()
-	for _, column := range columns {
-		c.columns = append(c.columns, named(column))
+	if len(columns) > 0 {
+		out := make([]selected, len(c.columns)+len(columns))
+		copy(out, c.columns)
+		for i, column := range columns {
+			out[len(c.columns)+i] = selected{name: column}
+		}
+		c.columns = out
 	}
 
 	return c
@@ -380,6 +407,10 @@ func (q *Query) joinOn(kind, table string, source fragment, on func(q *Query) *Q
 var operators = []string{"=", "<>", "!=", "<", "<=", ">", ">=", "like", "not like"}
 
 func checkOperator(operator string) (string, error) {
+	switch operator {
+	case "=", "<>", "!=", "<", "<=", ">", ">=", "like", "not like":
+		return operator, nil
+	}
 	op := strings.ToLower(strings.TrimSpace(operator))
 	if !slices.Contains(operators, op) {
 		return "", fmt.Errorf("db: %q isn't an operator: use one of %s", operator, strings.Join(operators, ", "))
@@ -389,9 +420,9 @@ func checkOperator(operator string) (string, error) {
 }
 
 // Where adds an AND condition comparing column with value using operator, such
-// as Where("votes", ">", 100). Comparing with nil translates "=" to IS NULL and
-// "<>" or "!=" to IS NOT NULL. value may also be a raw [Expr] or a scalar
-// subquery.
+// as Where("votes", ">", 100). Comparing with nil or a nil pointer translates
+// "=" to IS NULL and "<>" or "!=" to IS NOT NULL. value may also be a raw
+// [Expr] or a scalar subquery.
 //
 // column may include a JSON path such as "options->language" or
 // "options->languages[0]". Pass a Go value matching the JSON type: a number for
@@ -452,14 +483,16 @@ func (q *Query) where(boolean, column, operator string, value any) *Query {
 		return q.fail(err)
 	}
 
-	return q.add(boolean, func(conn *DB) (Expr, error) {
-		left, bind, err := conn.dialect.compared(column, value)
-		if err != nil {
-			return Expr{}, err
-		}
-
-		return comparison(conn, Expr{SQL: left}, op, bind(value))
+	c := q.clone()
+	c.wheres = append(c.wheres, condition{
+		boolean: boolean,
+		kind:    condCompare,
+		column:  column,
+		op:      op,
+		value:   value,
 	})
+
+	return c
 }
 
 // operand returns the SQL for a value: a placeholder, a raw expression, a
@@ -480,7 +513,7 @@ func (d *DB) operand(value any) (Expr, error) {
 
 func (q *Query) add(boolean string, sql fragment) *Query {
 	c := q.clone()
-	c.wheres = append(c.wheres, condition{boolean, sql})
+	c.wheres = append(c.wheres, condition{boolean: boolean, sql: sql})
 
 	return c
 }
@@ -530,22 +563,56 @@ func (q *Query) WhereGroupOn(group func(conn *DB, q *Query) *Query) *Query {
 	})
 }
 
+// A scopeFrame marks where an active [Query.Scope] call's own conditions start
+// in Query.wheres, so nested scopes only regroup conditions inside their
+// enclosing scope and Scope can tell whether its callback built on base.
+type scopeFrame struct {
+	floor int
+}
+
 // Scope applies scope to q and parenthesizes any conditions scope adds so an
 // [Query.OrWhere] inside scope cannot broaden conditions outside it. If q
 // already contains top-level OR conditions, Scope parenthesizes them too so
 // the scoped conditions constrain all prior branches.
 func (q *Query) Scope(scope func(q *Query) *Query) *Query {
-	scoped := scope(q)
-	if scoped.err != nil || len(scoped.wheres) <= len(q.wheres) {
-		return scoped
+	parentFloor := 0
+	if q.scope != nil {
+		parentFloor = q.scope.floor
 	}
 
 	before := slices.Clone(q.wheres)
-	if slices.ContainsFunc(before[min(1, len(before)):], func(c condition) bool { return c.boolean == "or" }) {
-		before = []condition{{"and", parenthesized(before)}}
+	segment := before[parentFloor:]
+	if slices.ContainsFunc(segment[min(1, len(segment)):], func(c condition) bool { return c.boolean == "or" }) {
+		before = append(before[:parentFloor:parentFloor], condition{boolean: "and", sql: parenthesized(segment)})
 	}
+
+	frame := &scopeFrame{floor: len(before)}
+	base := q.clone()
+	base.wheres = before
+	base.scope = frame
+
+	scoped := scope(base)
+	if q.err != nil {
+		return q
+	}
+	if scoped.err != nil {
+		return scoped
+	}
+
+	added := scoped.wheres
+	if scoped.scope == frame {
+		added = scoped.wheres[frame.floor:]
+	}
+
 	c := scoped.clone()
-	c.wheres = append(before, condition{"and", parenthesized(scoped.wheres[len(q.wheres):])})
+	c.scope = q.scope
+	if len(added) == 0 {
+		c.wheres = slices.Clone(q.wheres)
+
+		return c
+	}
+
+	c.wheres = append(slices.Clone(before), condition{boolean: "and", sql: parenthesized(slices.Clone(added))})
 
 	return c
 }
@@ -596,24 +663,16 @@ func (q *Query) whereIn(column, operator string, values any) *Query {
 		return q.add("and", fixed("1 = 1"))
 	}
 
-	return q.add("and", func(conn *DB) (Expr, error) {
-		left, bind, err := conn.dialect.compared(column, args...)
-		if err != nil {
-			return Expr{}, err
-		}
-		list := make([]string, len(args))
-		var bound []any
-		for i, arg := range args {
-			operand, err := conn.operand(bind(arg))
-			if err != nil {
-				return Expr{}, err
-			}
-			list[i] = operand.SQL
-			bound = append(bound, operand.Args...)
-		}
-
-		return Expr{SQL: left + " " + operator + " (" + strings.Join(list, ", ") + ")", Args: bound}, nil
+	c := q.clone()
+	c.wheres = append(c.wheres, condition{
+		boolean: "and",
+		kind:    condIn,
+		column:  column,
+		op:      operator,
+		values:  args,
 	})
+
+	return c
 }
 
 // WhereNull filters rows where column is NULL.
@@ -719,9 +778,9 @@ func (q *Query) WhereSub(sub *Query, operator string, value any) *Query {
 }
 
 // comparison returns the condition that left compares with value, where
-// nil is NULL.
+// nil, or a nil pointer such as (*int)(nil), is NULL.
 func comparison(conn *DB, left Expr, op string, value any) (Expr, error) {
-	if value == nil {
+	if rv := reflect.ValueOf(value); value == nil || rv.Kind() == reflect.Pointer && rv.IsNil() {
 		switch op {
 		case "=":
 			return Expr{SQL: left.SQL + " is null", Args: left.Args}, nil
@@ -1028,7 +1087,7 @@ func (q *Query) GroupBy(columns ...string) *Query {
 // parentheses and joined with AND.
 func (q *Query) HavingRaw(sql string, args ...any) *Query {
 	c := q.clone()
-	c.havings = append(c.havings, condition{"and", fixed("("+sql+")", args...)})
+	c.havings = append(c.havings, condition{boolean: "and", sql: fixed("("+sql+")", args...)})
 
 	return c
 }
@@ -1059,7 +1118,7 @@ func (q *Query) having(boolean, column, operator string, value any) *Query {
 	}
 
 	c := q.clone()
-	c.havings = append(c.havings, condition{boolean, func(conn *DB) (Expr, error) {
+	c.havings = append(c.havings, condition{boolean: boolean, sql: func(conn *DB) (Expr, error) {
 		left, err := conn.dialect.aggregated(column)
 		if err != nil {
 			return Expr{}, err
@@ -1108,7 +1167,7 @@ func (q *Query) OrderByDesc(column string) *Query {
 }
 
 func (q *Query) orderBy(column string, desc bool) *Query {
-	return q.order(order{column, desc, sortedBy(column, desc)})
+	return q.order(order{column: column, desc: desc})
 }
 
 // sortedBy returns the order by item that sorts by column.
@@ -1303,8 +1362,8 @@ func (q *Query) order(o order) *Query {
 // zero return no rows.
 func (q *Query) Limit(n int) *Query {
 	c := q.clone()
-	n = max(n, 0)
-	c.limit = &n
+	c.limit = max(n, 0)
+	c.hasLimit = true
 
 	return c
 }

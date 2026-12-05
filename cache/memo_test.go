@@ -30,7 +30,7 @@ func TestAMemoRemembersReadsForTheRestOfItsUnitOfWork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	memo := cache.Memo(ctx)
+	memo := cache.Memo()
 	if got, ok, err := memo.Get[string](ctx, "theme"); got != "dark" || !ok || err != nil {
 		t.Fatalf("the first read returned %q, %t, %v, want dark", got, ok, err)
 	}
@@ -49,7 +49,7 @@ func TestAMemoRemembersReadsForTheRestOfItsUnitOfWork(t *testing.T) {
 	if got, _, _ := memo.Get[string](ctx, "theme"); got != "dark" {
 		t.Errorf("the memo read %q again, want the remembered dark", got)
 	}
-	if has, _ := cache.Memo(ctx).Has(ctx, "missing"); has {
+	if has, _ := cache.Memo().Has(ctx, "missing"); has {
 		t.Error("a second memo in the same unit of work didn't remember the miss")
 	}
 	if values, _ := memo.Many[string](ctx, "theme", "missing"); len(values) != 1 || values["theme"] != "dark" {
@@ -75,7 +75,7 @@ func TestAMemoRemembersReadsForTheRestOfItsUnitOfWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh := client.Context()
-	if got, _, _ := cache.Memo(fresh).Get[string](fresh, "theme"); got != "green" {
+	if got, _, _ := cache.Memo().Get[string](fresh, "theme"); got != "green" {
 		t.Errorf("a new context's memo read %q, want the store's green", got)
 	}
 }
@@ -85,7 +85,7 @@ func TestEachRequestHasAMemoOfItsOwn(t *testing.T) {
 	prefix := laraveltest.Config().Cache.Prefix
 	client, _ := memoApp(t, own, laravel.Routes{API: func(route *routing.Router, _ *config.Config) {
 		route.Get("/theme", func(r *web.Request) *web.Response {
-			memo := cache.Memo(r)
+			memo := cache.Memo()
 			before, _, _ := memo.Get[string](r, "theme")
 			_ = own.Put(r, prefix+"theme", []byte(`"`+before+`!"`), time.Hour)
 			after, _, _ := memo.Get[string](r, "theme")

@@ -118,55 +118,296 @@ var (
 	}}
 )
 
+type numBoundKind uint8
+
+const (
+	numBoundInt numBoundKind = iota
+	numBoundUint
+	numBoundFloat64
+	numBoundFloat32
+)
+
+func packNumBound[T Number](n T) (uint64, numBoundKind) {
+	switch v := any(n).(type) {
+	case int:
+		return uint64(int64(v)), numBoundInt
+	case int64:
+		return uint64(v), numBoundInt
+	case int32:
+		return uint64(int64(v)), numBoundInt
+	case int16:
+		return uint64(int64(v)), numBoundInt
+	case int8:
+		return uint64(int64(v)), numBoundInt
+	case uint:
+		return uint64(v), numBoundUint
+	case uint64:
+		return v, numBoundUint
+	case uint32:
+		return uint64(v), numBoundUint
+	case uint16:
+		return uint64(v), numBoundUint
+	case uint8:
+		return uint64(v), numBoundUint
+	case float64:
+		return math.Float64bits(v), numBoundFloat64
+	case float32:
+		return math.Float64bits(float64(v)), numBoundFloat32
+	default:
+		rv := reflect.ValueOf(n)
+		switch {
+		case rv.CanInt():
+			return uint64(rv.Int()), numBoundInt
+		case rv.CanUint():
+			return rv.Uint(), numBoundUint
+		default:
+			if rv.Type().Bits() == 32 {
+				return math.Float64bits(rv.Float()), numBoundFloat32
+			}
+			return math.Float64bits(rv.Float()), numBoundFloat64
+		}
+	}
+}
+
+func boundFloat64(raw uint64, kind numBoundKind) float64 {
+	switch kind {
+	case numBoundInt:
+		return float64(int64(raw))
+	case numBoundUint:
+		return float64(raw)
+	default:
+		return math.Float64frombits(raw)
+	}
+}
+
+func boundText(raw uint64, kind numBoundKind) string {
+	switch kind {
+	case numBoundInt:
+		return strconv.FormatInt(int64(raw), 10)
+	case numBoundUint:
+		return strconv.FormatUint(raw, 10)
+	case numBoundFloat32:
+		return strconv.FormatFloat(math.Float64frombits(raw), 'f', -1, 32)
+	default:
+		return strconv.FormatFloat(math.Float64frombits(raw), 'f', -1, 64)
+	}
+}
+
+func numBoundRat(raw uint64, kind numBoundKind) *big.Rat {
+	switch kind {
+	case numBoundInt:
+		return new(big.Rat).SetInt64(int64(raw))
+	case numBoundUint:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(raw))
+	case numBoundFloat32:
+		rat, _ := scalar.ParseRat(strconv.FormatFloat(math.Float64frombits(raw), 'g', -1, 32))
+		return rat
+	default:
+		rat, _ := scalar.ParseRat(strconv.FormatFloat(math.Float64frombits(raw), 'g', -1, 64))
+		return rat
+	}
+}
+
+func boundCmpInt64(v int64, raw uint64, kind numBoundKind) (int, bool) {
+	switch kind {
+	case numBoundInt:
+		return cmp.Compare(v, int64(raw)), true
+	case numBoundUint:
+		if v < 0 {
+			return -1, true
+		}
+		return cmp.Compare(uint64(v), raw), true
+	default:
+		return 0, false
+	}
+}
+
+func boundCmpUint64(v uint64, raw uint64, kind numBoundKind) (int, bool) {
+	switch kind {
+	case numBoundInt:
+		if int64(raw) < 0 {
+			return 1, true
+		}
+		return cmp.Compare(v, raw), true
+	case numBoundUint:
+		return cmp.Compare(v, raw), true
+	default:
+		return 0, false
+	}
+}
+
+func (c Check) checkSize(f validation.Field) bool {
+	if f.Kind() == validation.Number {
+		if ok, handled := c.cmpFastNumber(f.Value); handled {
+			return ok
+		}
+		if dec, ok := decimalOf(f); ok {
+			val, ok := scalar.ParseRat(dec.String())
+			return ok && c.cmpRat(val)
+		}
+		if bi, ok := bigIntOf(f); ok {
+			return c.cmpRat(new(big.Rat).SetInt(bi))
+		}
+		size, ok := f.Size()
+		if !ok {
+			return false
+		}
+		val := exact(f, size)
+		return val != nil && c.cmpRat(val)
+	}
+	size, ok := f.Size()
+	if !ok {
+		return false
+	}
+
+	return c.cmpFloat(size)
+}
+
+func (c Check) cmpFastNumber(val any) (bool, bool) {
+	switch v := val.(type) {
+	case int:
+		return c.cmpInt64(int64(v))
+	case int64:
+		return c.cmpInt64(v)
+	case int32:
+		return c.cmpInt64(int64(v))
+	case int16:
+		return c.cmpInt64(int64(v))
+	case int8:
+		return c.cmpInt64(int64(v))
+	case uint:
+		return c.cmpUint64(uint64(v))
+	case uint64:
+		return c.cmpUint64(v)
+	case uint32:
+		return c.cmpUint64(uint64(v))
+	case uint16:
+		return c.cmpUint64(uint64(v))
+	case uint8:
+		return c.cmpUint64(uint64(v))
+	}
+
+	return false, false
+}
+
+func (c Check) cmpInt64(v int64) (bool, bool) {
+	switch c.sizeOp {
+	case sizeOpMin:
+		d, ok := boundCmpInt64(v, c.boundA, c.boundAKind)
+		return d >= 0, ok
+	case sizeOpMax:
+		d, ok := boundCmpInt64(v, c.boundA, c.boundAKind)
+		return d <= 0, ok
+	case sizeOpEq:
+		d, ok := boundCmpInt64(v, c.boundA, c.boundAKind)
+		return d == 0, ok
+	case sizeOpBetween:
+		lo, ok1 := boundCmpInt64(v, c.boundA, c.boundAKind)
+		hi, ok2 := boundCmpInt64(v, c.boundB, c.boundBKind)
+		return lo >= 0 && hi <= 0, ok1 && ok2
+	}
+
+	return false, false
+}
+
+func (c Check) cmpUint64(v uint64) (bool, bool) {
+	switch c.sizeOp {
+	case sizeOpMin:
+		d, ok := boundCmpUint64(v, c.boundA, c.boundAKind)
+		return d >= 0, ok
+	case sizeOpMax:
+		d, ok := boundCmpUint64(v, c.boundA, c.boundAKind)
+		return d <= 0, ok
+	case sizeOpEq:
+		d, ok := boundCmpUint64(v, c.boundA, c.boundAKind)
+		return d == 0, ok
+	case sizeOpBetween:
+		lo, ok1 := boundCmpUint64(v, c.boundA, c.boundAKind)
+		hi, ok2 := boundCmpUint64(v, c.boundB, c.boundBKind)
+		return lo >= 0 && hi <= 0, ok1 && ok2
+	}
+
+	return false, false
+}
+
+func (c Check) cmpFloat(size float64) bool {
+	a := boundFloat64(c.boundA, c.boundAKind)
+	switch c.sizeOp {
+	case sizeOpMin:
+		return size >= a
+	case sizeOpMax:
+		return size <= a
+	case sizeOpEq:
+		return size == a
+	case sizeOpBetween:
+		return size >= a && size <= boundFloat64(c.boundB, c.boundBKind)
+	}
+
+	return false
+}
+
+func (c Check) cmpRat(size *big.Rat) bool {
+	switch c.sizeOp {
+	case sizeOpMin:
+		limit := numBoundRat(c.boundA, c.boundAKind)
+		return limit != nil && size.Cmp(limit) >= 0
+	case sizeOpMax:
+		limit := numBoundRat(c.boundA, c.boundAKind)
+		return limit != nil && size.Cmp(limit) <= 0
+	case sizeOpEq:
+		want := numBoundRat(c.boundA, c.boundAKind)
+		return want != nil && size.Cmp(want) == 0
+	case sizeOpBetween:
+		low := numBoundRat(c.boundA, c.boundAKind)
+		high := numBoundRat(c.boundB, c.boundBKind)
+		return low != nil && high != nil && size.Cmp(low) >= 0 && size.Cmp(high) <= 0
+	}
+
+	return false
+}
+
+func (c Check) sizeReplace() map[string]string {
+	switch c.sizeOp {
+	case sizeOpMin:
+		return map[string]string{"min": boundText(c.boundA, c.boundAKind)}
+	case sizeOpMax:
+		return map[string]string{"max": boundText(c.boundA, c.boundAKind)}
+	case sizeOpEq:
+		return map[string]string{"size": boundText(c.boundA, c.boundAKind)}
+	case sizeOpBetween:
+		return map[string]string{"min": boundText(c.boundA, c.boundAKind), "max": boundText(c.boundB, c.boundBKind)}
+	}
+
+	return nil
+}
+
 // Min requires a field's size to be at least n: Unicode characters for strings,
 // numeric value for numbers, item count for slices and maps, or kilobytes for
 // uploaded files.
 func Min[T Number](n T) Check {
-	limit, text := exactNumber(n)
-	limitF := float64(n)
-
-	return sized("min", map[string]string{"min": text},
-		func(size float64) bool { return size >= limitF },
-		func(size *big.Rat) bool { return limit != nil && size.Cmp(limit) >= 0 },
-	)
+	a, ak := packNumBound(n)
+	return Check{name: "min", sizeOp: sizeOpMin, boundA: a, boundAKind: ak}
 }
 
 // Max requires a field's size to be at most n: Unicode characters for strings,
 // numeric value for numbers, item count for slices and maps, or kilobytes for
 // uploaded files.
 func Max[T Number](n T) Check {
-	limit, text := exactNumber(n)
-	limitF := float64(n)
-
-	return sized("max", map[string]string{"max": text},
-		func(size float64) bool { return size <= limitF },
-		func(size *big.Rat) bool { return limit != nil && size.Cmp(limit) <= 0 },
-	)
+	a, ak := packNumBound(n)
+	return Check{name: "max", sizeOp: sizeOpMax, boundA: a, boundAKind: ak}
 }
 
 // Between requires a field's size to fall between min and max, inclusive.
 func Between[T Number](min, max T) Check {
-	low, lowText := exactNumber(min)
-	high, highText := exactNumber(max)
-	lowF, highF := float64(min), float64(max)
-
-	return sized("between", map[string]string{"min": lowText, "max": highText},
-		func(size float64) bool { return size >= lowF && size <= highF },
-		func(size *big.Rat) bool {
-			return low != nil && high != nil && size.Cmp(low) >= 0 && size.Cmp(high) <= 0
-		},
-	)
+	a, ak := packNumBound(min)
+	b, bk := packNumBound(max)
+	return Check{name: "between", sizeOp: sizeOpBetween, boundA: a, boundAKind: ak, boundB: b, boundBKind: bk}
 }
 
 // Size requires a field's size to equal n exactly.
 func Size[T Number](n T) Check {
-	want, text := exactNumber(n)
-	wantF := float64(n)
-
-	return sized("size", map[string]string{"size": text},
-		func(size float64) bool { return size == wantF },
-		func(size *big.Rat) bool { return want != nil && size.Cmp(want) == 0 },
-	)
+	a, ak := packNumBound(n)
+	return Check{name: "size", sizeOp: sizeOpEq, boundA: a, boundAKind: ak}
 }
 
 // GT requires the field's size to be strictly greater than the field pointed to
@@ -426,31 +667,6 @@ func isStringInteger(value string, unsigned bool) bool {
 	_, err := strconv.ParseInt(text, 10, 64)
 
 	return err == nil
-}
-
-func sized(name string, replace map[string]string, cmpFloat func(size float64) bool, cmpRat func(size *big.Rat) bool) Check {
-	return Check{
-		name: name,
-		passes: func(f validation.Field) bool {
-			if dec, ok := decimalOf(f); ok {
-				val, ok := scalar.ParseRat(dec.String())
-				return ok && cmpRat(val)
-			}
-			if bi, ok := bigIntOf(f); ok {
-				return cmpRat(new(big.Rat).SetInt(bi))
-			}
-			size, ok := f.Size()
-			if !ok {
-				return false
-			}
-			if f.Kind() == validation.Number {
-				val := exact(f, size)
-				return val != nil && cmpRat(val)
-			}
-			return cmpFloat(size)
-		},
-		replace: fixed(replace),
-	}
 }
 
 func exactNumber[T Number](n T) (*big.Rat, string) {

@@ -123,8 +123,16 @@ func ValidID(id string) bool {
 }
 
 func random(length int) string {
-	text := make([]byte, 0, length)
-	buffer := make([]byte, length)
+	var textArr [64]byte
+	var bufArr [64]byte
+	var text, buffer []byte
+	if length <= len(textArr) {
+		text = textArr[:0]
+		buffer = bufArr[:length]
+	} else {
+		text = make([]byte, 0, length)
+		buffer = make([]byte, length)
+	}
 	for len(text) < length {
 		rand.Read(buffer)
 		for _, b := range buffer {

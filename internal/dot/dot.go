@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Get returns the value at path in data, a map or a slice, and whether it
@@ -194,12 +195,26 @@ type Field struct {
 	reflect.StructField
 }
 
-// Fields returns the fields of the struct t that input names, as
-// encoding/json picks them: a field hides any field of the same name deeper
-// in an embedded struct, and two fields of one name at the same depth hide
-// each other. Go's selectors read the same field, so form.Page is the field
-// that input binds and rules measure.
-func Fields(t reflect.Type) []Field {
+type structMeta struct {
+	fields       []Field
+	byName       map[string]int
+	duplicate    string
+	hasDuplicate bool
+}
+
+var structCache sync.Map // reflect.Type -> *structMeta
+
+func metaFor(t reflect.Type) *structMeta {
+	if cached, ok := structCache.Load(t); ok {
+		return cached.(*structMeta)
+	}
+	meta := computeStructMeta(t)
+	actual, _ := structCache.LoadOrStore(t, meta)
+
+	return actual.(*structMeta)
+}
+
+func computeStructMeta(t reflect.Type) *structMeta {
 	type embedded struct {
 		typ   reflect.Type
 		index []int
@@ -207,6 +222,8 @@ func Fields(t reflect.Type) []Field {
 	}
 
 	var fields []Field
+	var duplicate string
+	hasDuplicate := false
 	hidden := map[string]bool{}
 	visited := map[reflect.Type]bool{}
 	for level := []embedded{{typ: t, count: 1}}; len(level) > 0; {
@@ -221,7 +238,6 @@ func Fields(t reflect.Type) []Field {
 			for i := range at.typ.NumField() {
 				field := at.typ.Field(i)
 				name, ok := Name(field)
-				index := append(slices.Clip(at.index), i)
 				switch {
 				case !ok:
 				case name == "":
@@ -235,11 +251,12 @@ func Fields(t reflect.Type) []Field {
 						}
 					} else {
 						nextPos[inner] = len(next)
+						index := append(slices.Clip(at.index), i)
 						next = append(next, embedded{typ: inner, index: index, count: at.count})
 					}
 				case !hidden[name]:
 					if named[name] == 0 {
-						field.Index = index
+						field.Index = append(slices.Clip(at.index), i)
 						found = append(found, Field{Name: name, StructField: field})
 					}
 					named[name] += at.count
@@ -252,74 +269,57 @@ func Fields(t reflect.Type) []Field {
 		for _, field := range found {
 			if named[field.Name] == 1 {
 				fields = append(fields, field)
+			} else if !hasDuplicate {
+				duplicate = field.Name
+				hasDuplicate = true
 			}
 			hidden[field.Name] = true
 		}
 		level = next
 	}
 
-	return fields
+	fields = slices.Clip(fields)
+	byName := make(map[string]int, len(fields))
+	for i, field := range fields {
+		byName[field.Name] = i
+	}
+
+	return &structMeta{
+		fields:       fields,
+		byName:       byName,
+		duplicate:    duplicate,
+		hasDuplicate: hasDuplicate,
+	}
+}
+
+// Fields returns the fields of the struct t that input names, as
+// encoding/json picks them: a field hides any field of the same name deeper
+// in an embedded struct, and two fields of one name at the same depth hide
+// each other. Go's selectors read the same field, so form.Page is the field
+// that input binds and rules measure.
+//
+// The returned slice is cached and shared; callers must not modify it.
+func Fields(t reflect.Type) []Field {
+	return metaFor(t).fields
+}
+
+// FieldByName returns the named input field of struct type t in O(1) time.
+func FieldByName(t reflect.Type, name string) (Field, bool) {
+	m := metaFor(t)
+	if idx, ok := m.byName[name]; ok {
+		return m.fields[idx], true
+	}
+
+	return Field{}, false
 }
 
 // DuplicateName returns the first JSON field name claimed by more than one
 // field at the same embedding depth in struct type t, which [Fields] drops as
 // ambiguous.
 func DuplicateName(t reflect.Type) (string, bool) {
-	type embedded struct {
-		typ   reflect.Type
-		count int
-	}
+	m := metaFor(t)
 
-	hidden := map[string]bool{}
-	visited := map[reflect.Type]bool{}
-	for level := []embedded{{typ: t, count: 1}}; len(level) > 0; {
-		var next []embedded
-		nextPos := map[reflect.Type]int{}
-		var names []string
-		counts := map[string]int{}
-		for _, at := range level {
-			if visited[at.typ] {
-				continue
-			}
-			for i := range at.typ.NumField() {
-				field := at.typ.Field(i)
-				name, ok := Name(field)
-				switch {
-				case !ok:
-				case name == "":
-					inner := field.Type
-					if inner.Kind() == reflect.Pointer {
-						inner = inner.Elem()
-					}
-					if pos, exists := nextPos[inner]; exists {
-						if next[pos].count < 2 {
-							next[pos].count = 2
-						}
-					} else {
-						nextPos[inner] = len(next)
-						next = append(next, embedded{typ: inner, count: at.count})
-					}
-				case !hidden[name]:
-					if counts[name] == 0 {
-						names = append(names, name)
-					}
-					counts[name] += at.count
-				}
-			}
-		}
-		for _, at := range level {
-			visited[at.typ] = true
-		}
-		for _, name := range names {
-			if counts[name] > 1 {
-				return name, true
-			}
-			hidden[name] = true
-		}
-		level = next
-	}
-
-	return "", false
+	return m.duplicate, m.hasDuplicate
 }
 
 // ValidTransform reports whether tag is a supported field transform tag value.
@@ -349,11 +349,25 @@ func Sometimes(t reflect.Type) bool {
 	return t.Kind() == reflect.Struct && t.PkgPath() == "go.laravel.com/validation" && strings.HasPrefix(t.Name(), "Sometimes[")
 }
 
+var checkedSometimes sync.Map // reflect.Type -> struct{}
+
+// RuleSkipResolve reports whether rule is a built-in rule with no unresolved
+// sibling field pointer, so validation.For can skip calling ResolveField.
+// Package validation/rule sets it.
+var RuleSkipResolve func(rule any) bool
+
 // CheckSometimes panics if validation.Sometimes[T] appears anywhere reachable
 // from t other than as a direct named struct field (such as a pointer, slice,
 // array, map element, anonymous embed, top-level type, or nested Sometimes).
 func CheckSometimes(t reflect.Type) {
+	if t == nil {
+		return
+	}
+	if _, ok := checkedSometimes.Load(t); ok {
+		return
+	}
 	checkSometimes(t, false, map[reflect.Type]bool{})
+	checkedSometimes.Store(t, struct{}{})
 }
 
 func checkSometimes(t reflect.Type, allow bool, seen map[reflect.Type]bool) {

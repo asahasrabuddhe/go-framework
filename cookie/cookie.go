@@ -20,9 +20,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/crypt"
@@ -89,13 +91,61 @@ func Decrypt(encrypter *crypt.Encrypter, name, value string) (string, bool) {
 	return "", false
 }
 
+var v2Suffix = []byte("v2")
+
+type prefixKey struct {
+	key    [32]byte
+	keyLen uint8
+	name   string
+}
+
+var (
+	prefixMu    sync.RWMutex
+	prefixCache = map[prefixKey]string{}
+)
+
+const maxPrefixCacheEntries = 256
+
 // prefix is Laravel's cookie value prefix: an HMAC-SHA1 of the name, in
 // hex, and a pipe.
 func prefix(name string, key []byte) string {
-	mac := hmac.New(sha1.New, key)
-	mac.Write([]byte(name + "v2"))
+	if len(key) <= 32 {
+		var k prefixKey
+		copy(k.key[:], key)
+		k.keyLen = uint8(len(key))
+		k.name = name
 
-	return hex.EncodeToString(mac.Sum(nil)) + "|"
+		prefixMu.RLock()
+		cached, ok := prefixCache[k]
+		prefixMu.RUnlock()
+		if ok {
+			return cached
+		}
+
+		p := computePrefix(name, key)
+		prefixMu.Lock()
+		if len(prefixCache) < maxPrefixCacheEntries {
+			prefixCache[k] = p
+		}
+		prefixMu.Unlock()
+
+		return p
+	}
+
+	return computePrefix(name, key)
+}
+
+func computePrefix(name string, key []byte) string {
+	mac := hmac.New(sha1.New, key)
+	_, _ = io.WriteString(mac, name)
+	mac.Write(v2Suffix)
+
+	var sum [sha1.Size]byte
+	var out [sha1.Size*2 + 1]byte
+	hex.Encode(out[:sha1.Size*2], mac.Sum(sum[:0]))
+	out[sha1.Size*2] = '|'
+
+	return string(out[:])
 }
 
 // Escape percent-encodes a cookie value for the Set-Cookie header so it can
@@ -106,7 +156,7 @@ func Escape(value string) string {
 	// a space, in one allocation.
 	escaped := 0
 	for i := range len(value) {
-		if !unreserved(value[i]) {
+		if !unreservedTable[value[i]] {
 			escaped++
 		}
 	}
@@ -117,7 +167,7 @@ func Escape(value string) string {
 	var b strings.Builder
 	b.Grow(len(value) + 2*escaped)
 	for i := range len(value) {
-		if c := value[i]; unreserved(c) {
+		if c := value[i]; unreservedTable[c] {
 			b.WriteByte(c)
 		} else {
 			b.WriteByte('%')
@@ -131,10 +181,23 @@ func Escape(value string) string {
 
 const upperHex = "0123456789ABCDEF"
 
-// unreserved reports whether c stands for itself in an escaped value.
-func unreserved(c byte) bool {
-	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '_' || c == '.' || c == '~'
-}
+var unreservedTable = func() [256]bool {
+	var t [256]bool
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	t['-'] = true
+	t['_'] = true
+	t['.'] = true
+	t['~'] = true
+	return t
+}()
 
 // Unescape reverses [Escape]. It returns values that are not percent-encoded
 // unchanged.

@@ -461,7 +461,7 @@ func TestQueueConfigurationMistakesStopTheApplication(t *testing.T) {
 		"isn't a job or a callback",
 		"the method laravel_test.contextMiddlewareJob.Middleware has the wrong signature: it takes no arguments",
 		"the method laravel_test.batchFirstCatch.Catch has the wrong signature: it takes (ctx context.Context, err error) or (ctx context.Context, batch *queue.Batch, err error)",
-		`the exports queue connection's OverflowStore can't be used: laravel: cache.Named is given "dynamo", which isn't a cache store`,
+		`the exports queue connection's OverflowStore can't be used: laravel: cache.Use is given "dynamo", which isn't a cache store`,
 	} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("New returned %v, want an error containing %q", err, want)
@@ -1081,8 +1081,18 @@ func TestTheDatabaseDriverReturnsAJobItClaimedAsTheWorkerStopped(t *testing.T) {
 		}
 
 		job, err := driver.Reserve(ctx, []string{"default"})
-		if err != nil || job == nil {
-			t.Fatalf("Reserve returned %v, %v, want the job it claimed", job, err)
+		if err != nil {
+			// On MySQL and MariaDB the claim runs in a transaction, so a stop
+			// before commit rolls it back without spending an attempt.
+			if job != nil {
+				t.Fatalf("Reserve returned both a job and an error: %v, %v", job, err)
+			}
+			job, err = driver.Reserve(t.Context(), []string{"default"})
+			if err != nil || job == nil {
+				t.Fatalf("Reserve after rollback returned %v, %v, want the unclaimed job", job, err)
+			}
+		} else if job == nil {
+			t.Fatal("Reserve returned nil, nil, want the job it claimed")
 		}
 		if job.Attempts() != 1 {
 			t.Errorf("Attempts() = %d, want 1", job.Attempts())
@@ -1248,6 +1258,40 @@ func TestAChainContinuesOnTheWorker(t *testing.T) {
 		client.Command("queue:work --stop-when-empty").AssertSuccessful()
 
 		if want := []string{"one", "batched", "last"}; !slices.Equal(noted(key), want) {
+			t.Errorf("noted %q, want %q", noted(key), want)
+		}
+	})
+}
+
+func TestABatchOfEmptyChainsFinishesAndContinues(t *testing.T) {
+	eachQueueDatabase(t, func(t *testing.T, client *laraveltest.Client, conn *db.DB) {
+		ctx := client.Context()
+
+		key := noteKey(t) + "/callbacks"
+		var none []noteJob
+		id, err := queue.NewBatch(queue.NewChain(none), queue.NewChain()).
+			Then(batchNotes{Key: key}).Finally(batchNotes{Key: key}).Dispatch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"then 0/0", "finally cancelled=false"}; !slices.Equal(noted(key), want) {
+			t.Errorf("noted %q, want %q", noted(key), want)
+		}
+		batch, ok, err := queue.From(ctx).FindBatch(ctx, id)
+		if err != nil || !ok || !batch.Finished() {
+			t.Errorf("FindBatch returned %+v, %t, %v, want a finished batch", batch, ok, err)
+		}
+
+		key = noteKey(t) + "/chain"
+		_, err = queue.NewChain(
+			queue.NewBatch(queue.NewChain(none)),
+			noteJob{Key: key, Note: "after"},
+		).Dispatch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+		if want := []string{"after"}; !slices.Equal(noted(key), want) {
 			t.Errorf("noted %q, want %q", noted(key), want)
 		}
 	})

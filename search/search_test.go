@@ -350,6 +350,102 @@ func TestTheDatabaseEngineRanksFullTextMatches(t *testing.T) {
 	})
 }
 
+// bodyOnly is a post whose only searchable field is fulltext, which
+// PostgreSQL indexes directly without a union.
+type bodyOnly struct {
+	ID   int64  `json:"id"`
+	Body string `json:"body" search:"fulltext"`
+}
+
+func (bodyOnly) TableName() string   { return "searchtest_posts" }
+func (bodyOnly) SearchIndex() string { return "body_only_posts" }
+
+// indexedMixedPost mixes text and fulltext with a SearchIndexed scope so tests
+// verify the scope and outer filters apply to both union branches on PostgreSQL.
+type indexedMixedPost struct {
+	ID        int64   `json:"id"`
+	UserID    int64   `json:"user_id" search:"filterable"`
+	Title     string  `json:"title" search:"text"`
+	Body      string  `json:"body" search:"fulltext"`
+	Published bool    `json:"published"`
+	User      *author `json:"user,omitzero" model:"belongs_to,foreign_key=user_id"`
+}
+
+func (indexedMixedPost) TableName() string   { return "searchtest_posts" }
+func (indexedMixedPost) SearchIndex() string { return "indexed_mixed_posts" }
+
+func (indexedMixedPost) SearchIndexed(q *model.Builder[indexedMixedPost]) *model.Builder[indexedMixedPost] {
+	return q.WhereEq("published", true).With("user")
+}
+
+func TestTheDatabaseEngineUsesThePostgresFullTextIndexBesideLikeMatches(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		client := laraveltest.New(t, laravel.Options{
+			Config:     cfg,
+			Drivers:    drivers,
+			Searchable: []any{post{}, bodyOnly{}, indexedMixedPost{}},
+		})
+		ctx := client.Context()
+		taylor, _, _ := seed(t, ctx)
+
+		mixed := search.Query[indexedMixedPost]("carbonara").WhereEq("user_id", taylor.ID)
+		got, err := mixed.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Title != "Carbonara at home" || got[0].User == nil || got[0].User.Name != "Taylor" {
+			t.Fatalf("filtered mixed SearchIndexed query returned %+v, want Carbonara at home with Taylor loaded", got)
+		}
+
+		sql, args, err := search.DatabaseSQL(ctx, mixed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn.Dialect() != db.Postgres {
+			if strings.Contains(sql, " union ") || strings.Contains(sql, " in (") {
+				t.Errorf("%s should keep a plain OR without a union or subquery:\n%s", conn.Dialect(), sql)
+			}
+			return
+		}
+
+		likesBranch, fullTextBranch, ok := strings.Cut(sql, " union ")
+		if !ok {
+			t.Fatalf("PostgreSQL mixed search should union the like and full-text keys:\n%s", sql)
+		}
+		for _, branch := range []string{likesBranch, fullTextBranch} {
+			if !strings.Contains(branch, `"searchtest_posts"."user_id"`) {
+				t.Errorf("outer filter missing from union branch:\n%s", sql)
+			}
+			if !strings.Contains(branch, `"searchtest_posts"."published"`) {
+				t.Errorf("SearchIndexed filter missing from union branch:\n%s", sql)
+			}
+		}
+
+		fullTextOnlySQL, _, err := search.DatabaseSQL(ctx, search.Query[bodyOnly]("carbonara"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(fullTextOnlySQL, " union ") {
+			t.Errorf("a fulltext-only model needs no union:\n%s", fullTextOnlySQL)
+		}
+
+		err = db.Transaction(ctx, func(ctx context.Context) error {
+			if _, err := db.Exec(ctx, "set local enable_seqscan = off"); err != nil {
+				return err
+			}
+			lines, err := db.Select[string](ctx, "explain "+sql, args...)
+			if plan := strings.Join(lines, "\n"); err == nil && !strings.Contains(plan, "searchtest_posts_body_fulltext") {
+				t.Errorf("the search didn't use searchtest_posts_body_fulltext:\n%s\n%s", sql, plan)
+			}
+
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 // postFields holds a post's columns, which shared embeds with its ID.
 type postFields struct {
 	ID    int64  `json:"id"`
@@ -924,7 +1020,7 @@ func TestASyncJobWaitsForTheRowsLock(t *testing.T) {
 	ctx := client.Context()
 	job, lock := search.SyncJobOf(ctx, "post", int64(7))
 
-	row := cache.Lock(ctx, lock, time.Minute)
+	row := cache.Lock(lock, time.Minute)
 	if held, err := row.Acquire(ctx); err != nil || !held {
 		t.Fatalf("the lock wasn't acquired: %v", err)
 	}

@@ -169,6 +169,10 @@ func (b *builder) openGraph(h Head, title string) {
 	b.meta("og:site_name", h.SiteName)
 	b.meta("og:title", title)
 	b.meta("og:description", h.Description)
+	if b.entries["og:image"] != "" {
+		b.meta("og:image", "")
+		return
+	}
 	for i, image := range h.Images {
 		key := "og:image:" + strconv.Itoa(i)
 		b.add(tag{key, "meta", attributes("property", "og:image", "content", b.absolute(image.URL)) + ">"})
@@ -181,7 +185,7 @@ func (b *builder) openGraph(h Head, title string) {
 }
 
 // twitter adds the Twitter card's tags, when the head has one, falling back
-// to the Open Graph title and description.
+// to the Open Graph title, description, and image.
 func (b *builder) twitter(h Head, title string) {
 	if h.TwitterCard == "" && !b.hasMeta("twitter:") {
 		return
@@ -190,7 +194,10 @@ func (b *builder) twitter(h Head, title string) {
 	b.meta("twitter:card", h.TwitterCard)
 	b.meta("twitter:title", b.value("og:title", title))
 	b.meta("twitter:description", b.value("og:description", h.Description))
-	if len(h.Images) > 0 {
+	if image := b.entries["og:image"]; image != "" {
+		b.meta("twitter:image", image)
+		b.meta("twitter:image:alt", b.entries["og:image:alt"])
+	} else if len(h.Images) > 0 {
 		b.meta("twitter:image", b.absolute(h.Images[0].URL))
 		b.meta("twitter:image:alt", h.Images[0].Alt)
 	}

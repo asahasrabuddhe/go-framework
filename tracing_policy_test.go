@@ -38,6 +38,8 @@ import (
 	"go.laravel.com/mail"
 	"go.laravel.com/mail/resend"
 	"go.laravel.com/mail/ses"
+	"go.laravel.com/process"
+	"go.laravel.com/processtest"
 	"go.laravel.com/queue"
 	"go.laravel.com/redis"
 	"go.laravel.com/routing"
@@ -181,7 +183,7 @@ func TestExportedSpansHoldNoPlantedValues(t *testing.T) {
 				return web.NoContent()
 			})
 			route.Get("/redis", func(r *web.Request) *web.Response {
-				client := redis.Default(r)
+				client := redis.From(r)
 				if err := client.Set(r, "leaks", markerRedis, 0).Err(); err != nil {
 					return web.Fail(err)
 				}
@@ -462,7 +464,7 @@ var conformance = []conformanceRow{
 		setup: func(t *testing.T, options *laravel.Options) {
 			options.Config.Redis.Connections = map[string]config.RedisConnection{"default": {URL: os.Getenv("LARAVEL_TEST_REDIS_URL"), DB: 9}}
 			onRoute("/redis", func(r *web.Request) *web.Response {
-				_ = redis.Default(r).Do(r, "BREWCOFFEE").Err()
+				_ = redis.From(r).Do(r, "BREWCOFFEE").Err()
 				return web.NoContent()
 			})(t, options)
 		},
@@ -579,6 +581,19 @@ var conformance = []conformanceRow{
 		run:    running("schedule:run"),
 		span:   "kill -9 $$",
 		failed: true, errorType: "signal", description: "the process exited with a signal",
+	},
+	{
+		name: "a process that times out",
+		setup: onRoute("/import", func(r *web.Request) *web.Response {
+			_, err := process.Run(r, "bash", "import.sh")
+			return web.Fail(err)
+		}),
+		run: func(_ *testing.T, client *laraveltest.Client) {
+			processtest.New(client).Respond("*", processtest.TimedOut(processtest.Result{Output: markerBody}))
+			client.Get("/import")
+		},
+		span: "GET /import", kind: trace.SpanKindServer,
+		failed: true, errorType: "timeout", description: "the process timed out",
 	},
 	{
 		name: "a job that fails without an error",

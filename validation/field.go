@@ -554,7 +554,7 @@ func (f Field) Other(path string) Field {
 		run:        f.run,
 	}
 	if f.run != nil {
-		place, _ := walkSegments(f.run.root, concrete)
+		place, _ := walkSegments(f.run.root, concrete, false)
 		other.typ = place.typ
 		if !f.run.hasData {
 			other.Value, other.Present, _ = f.run.inspectTarget(concrete)
@@ -708,6 +708,9 @@ func (f Field) Repeated() bool {
 	pattern := f.relPattern
 
 	key := repeatKey{base: base, pattern: pattern}
+	if f.run.counts == nil {
+		f.run.counts = map[repeatKey]map[any]int{}
+	}
 	counts, ok := f.run.counts[key]
 	if !ok {
 		counts = map[any]int{}
@@ -1072,7 +1075,14 @@ func (f Field) Label() string {
 		text = defaultLabel(f.Path, f.pathSegments())
 	}
 
-	return replace(text, f.positions())
+	if len(f.stars) == 0 || strings.IndexByte(text, ':') < 0 {
+		return text
+	}
+	if indexVal, posVal, ok := f.positionValues(); ok {
+		return replacePositions(text, indexVal, posVal)
+	}
+
+	return text
 }
 
 // Fail returns a [*Failure] with the given message template for use in custom

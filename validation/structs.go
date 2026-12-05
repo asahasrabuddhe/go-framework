@@ -8,9 +8,128 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.laravel.com/internal/dot"
 )
+
+type structMeta struct {
+	hasOwnRules      bool
+	isPlain          bool
+	directEmbeds     []reflect.StructField
+	directRuleIfaces []reflect.StructField
+	nestedRuleFields []dot.Field
+}
+
+var structMetaCache sync.Map // reflect.Type -> *structMeta
+
+func structMetaFor(t reflect.Type) *structMeta {
+	if cached, ok := structMetaCache.Load(t); ok {
+		return cached.(*structMeta)
+	}
+	m := computeStructMeta(t)
+	actual, _ := structMetaCache.LoadOrStore(t, m)
+
+	return actual.(*structMeta)
+}
+
+func computeStructMeta(t reflect.Type) *structMeta {
+	m := &structMeta{
+		hasOwnRules:      definesOwnMethod(t, "Rules"),
+		isPlain:          isPlainStruct(t),
+		directEmbeds:     slices.Clip(directEmbeds(t)),
+		directRuleIfaces: slices.Clip(directRuleInterfaces(t)),
+	}
+	if m.isPlain || t.Kind() == reflect.Struct {
+		var nested []dot.Field
+		for _, field := range dot.Fields(t) {
+			if typeMayContainRules(field.Type, map[reflect.Type]bool{}) {
+				nested = append(nested, field)
+			}
+		}
+		m.nestedRuleFields = slices.Clip(nested)
+	}
+
+	return m
+}
+
+// typeMayContainRules reports whether values of type t could transitively
+// contain a struct or interface defining Rules.
+func typeMayContainRules(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	for {
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+			continue
+		}
+		if dot.Sometimes(t) {
+			t = t.Field(0).Type
+			continue
+		}
+		break
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return true
+	case reflect.Slice, reflect.Array:
+		return typeMayContainRules(t.Elem(), seen)
+	case reflect.Map:
+		if t.Key().Kind() != reflect.String {
+			return false
+		}
+		return typeMayContainRules(t.Elem(), seen)
+	case reflect.Struct:
+		if !isPlainStruct(t) {
+			return false
+		}
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		if definesOwnMethod(t, "Rules") {
+			return true
+		}
+		if len(directRuleInterfaces(t)) > 0 {
+			return true
+		}
+		for _, ef := range directEmbeds(t) {
+			if typeMayContainRules(ef.Type, seen) {
+				return true
+			}
+		}
+		for _, f := range dot.Fields(t) {
+			if typeMayContainRules(f.Type, seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+type schemaCacheKey struct {
+	root         reflect.Type
+	skipOwn      bool
+	resolverType reflect.Type
+}
+
+var checkedSchemas sync.Map // schemaCacheKey -> struct{}
+
+func (r *run) checkSchemaCached(t reflect.Type, skipOwn bool) {
+	var resolverType reflect.Type
+	if r.resolver != nil {
+		resolverType = reflect.TypeOf(r.resolver)
+	}
+	key := schemaCacheKey{root: t, skipOwn: skipOwn, resolverType: resolverType}
+	if _, ok := checkedSchemas.Load(key); ok {
+		return
+	}
+	r.checkSchema(t, skipOwn, false, false, map[reflect.Type]bool{})
+	checkedSchemas.Store(key, struct{}{})
+}
 
 // A ruleGroupEntry holds the rules that one struct instance's Rules method
 // gives a relative pattern, such as "street" or "artists.*".
@@ -57,7 +176,9 @@ func (r *run) gatherValue(v reflect.Value, base []string, optional []int, seen m
 				return nil
 			}
 			ptr := v.Pointer()
-			if seen[ptr] {
+			if seen == nil {
+				seen = map[uintptr]bool{}
+			} else if seen[ptr] {
 				return nil
 			}
 			seen[ptr] = true
@@ -143,10 +264,11 @@ func (r *run) gatherValue(v reflect.Value, base []string, optional []int, seen m
 		}
 	case reflect.Struct:
 		t := v.Type()
-		if len(base) > 0 && !isPlainStruct(t) {
+		meta := structMetaFor(t)
+		if len(base) > 0 && !meta.isPlain {
 			return nil
 		}
-		if len(base) > 0 && definesOwnMethod(t, "Rules") {
+		if len(base) > 0 && meta.hasOwnRules {
 			rs, ok, err := r.rulesOf(structPointer(v), t)
 			if err != nil {
 				return err
@@ -155,10 +277,12 @@ func (r *run) gatherValue(v reflect.Value, base []string, optional []int, seen m
 				r.addRules(base, optional, rs, nil)
 			}
 		}
-		if err := r.gatherEmbeddedValue(v, base, optional, nil, seen); err != nil {
-			return err
+		if len(meta.directEmbeds) > 0 || len(meta.directRuleIfaces) > 0 {
+			if err := r.gatherEmbeddedValue(v, base, optional, nil, seen); err != nil {
+				return err
+			}
 		}
-		for _, field := range dot.Fields(t) {
+		for _, field := range meta.nestedRuleFields {
 			fv, err := v.FieldByIndexErr(field.Index)
 			if err != nil {
 				fieldOpt := optional
@@ -184,8 +308,9 @@ func (r *run) gatherValue(v reflect.Value, base []string, optional []int, seen m
 // fields and each embedded interface's Rules method when non-nil.
 func (r *run) gatherEmbeddedValue(v reflect.Value, base []string, optional []int, allowed map[string]bool, seen map[uintptr]bool) error {
 	t := v.Type()
-	embeds := directEmbeds(t)
-	ifaces := directRuleInterfaces(t)
+	meta := structMetaFor(t)
+	embeds := meta.directEmbeds
+	ifaces := meta.directRuleIfaces
 	if len(embeds) == 0 && len(ifaces) == 0 {
 		return nil
 	}
@@ -226,7 +351,9 @@ func (r *run) gatherEmbeddedValue(v reflect.Value, base []string, optional []int
 				continue
 			}
 			ptr := ev.Pointer()
-			if seen[ptr] {
+			if seen == nil {
+				seen = map[uintptr]bool{}
+			} else if seen[ptr] {
 				continue
 			}
 			seen[ptr] = true
@@ -237,7 +364,7 @@ func (r *run) gatherEmbeddedValue(v reflect.Value, base []string, optional []int
 
 		embedAllowed := ownedFieldNames(named, ef.Index[0], allowed)
 		var err error
-		if definesOwnMethod(embedType, "Rules") {
+		if structMetaFor(embedType).hasOwnRules {
 			var rs Rules
 			var ok bool
 			rs, ok, err = r.rulesOf(structPointer(ev), embedType)
@@ -669,44 +796,56 @@ func structOrEmbedHasMethod(t reflect.Type, name string, seen map[reflect.Type]b
 // allowed is non-nil, only entries whose top-level segment appears in allowed
 // are added (filtering out fields shadowed by an enclosing struct).
 func (r *run) addRules(base []string, optional []int, rs Rules, allowed map[string]bool) {
-	for _, key := range slices.Sorted(maps.Keys(rs.fields)) {
+	var baseCopy []string
+	var optCopy []int
+	if len(base) > 0 {
+		baseCopy = slices.Clone(base)
+	}
+	if len(optional) > 0 {
+		optCopy = slices.Clone(optional)
+	}
+	for _, spec := range rs.fields {
 		if allowed != nil {
-			top, _, _ := strings.Cut(key, ".")
+			top, _, _ := strings.Cut(spec.pattern, ".")
 			if !allowed[top] {
 				continue
 			}
 		}
 		r.groups = append(r.groups, ruleGroupEntry{
-			base:     slices.Clone(base),
-			optional: slices.Clone(optional),
-			pattern:  key,
-			rules:    rs.fields[key],
+			base:     baseCopy,
+			optional: optCopy,
+			pattern:  spec.pattern,
+			rules:    spec.rules,
 		})
 	}
-	for _, key := range slices.Sorted(maps.Keys(rs.labels)) {
-		if allowed != nil {
-			top, _, _ := strings.Cut(key, ".")
-			if !allowed[top] {
-				continue
+	if len(rs.labels) > 0 {
+		for _, key := range slices.Sorted(maps.Keys(rs.labels)) {
+			if allowed != nil {
+				top, _, _ := strings.Cut(key, ".")
+				if !allowed[top] {
+					continue
+				}
 			}
+			r.labels = append(r.labels, scopedText{
+				base:    baseCopy,
+				pattern: key,
+				text:    rs.labels[key],
+			})
 		}
-		r.labels = append(r.labels, scopedText{
-			base:    slices.Clone(base),
-			pattern: key,
-			text:    rs.labels[key],
-		})
 	}
-	for _, key := range slices.Sorted(maps.Keys(rs.invalid)) {
-		if allowed != nil {
-			top, _, _ := strings.Cut(key, ".")
-			if !allowed[top] {
-				continue
+	if len(rs.invalid) > 0 {
+		for _, key := range slices.Sorted(maps.Keys(rs.invalid)) {
+			if allowed != nil {
+				top, _, _ := strings.Cut(key, ".")
+				if !allowed[top] {
+					continue
+				}
 			}
+			r.invalidMsgs = append(r.invalidMsgs, scopedText{
+				base:    baseCopy,
+				pattern: key,
+				text:    rs.invalid[key],
+			})
 		}
-		r.invalidMsgs = append(r.invalidMsgs, scopedText{
-			base:    slices.Clone(base),
-			pattern: key,
-			text:    rs.invalid[key],
-		})
 	}
 }

@@ -143,7 +143,7 @@ func (c *Client) retryWait(ctx context.Context, err error, attempt int, deadline
 
 // attempt sends a request once, waiting up to timeout for its response.
 func (c *Client) attempt(ctx context.Context, client *http.Client, method string, u *url.URL, body *outgoing, streaming bool, timeout time.Duration) (sent, error) {
-	attemptCtx, cancel := context.WithCancelCause(ctx)
+	attemptCtx, cancel := context.WithCancelCause(context.WithValue(ctx, connectTimeoutKey{}, c.connectTimeout))
 	watch := watch(timeout, cancel)
 	done := func() {
 		watch.stop()

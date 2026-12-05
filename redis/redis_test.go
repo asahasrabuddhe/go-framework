@@ -86,7 +86,7 @@ func TestHandlersCommandsAndTestsShareAConnectionsClient(t *testing.T) {
 		Commands: []laravel.Command{countView{key}},
 		Routes: laravel.Routes{API: func(route *routing.Router, _ *config.Config) {
 			route.Post("/views", func(r *web.Request) *web.Response {
-				views, err := redis.Default(r).Incr(r, key).Result()
+				views, err := redis.From(r).Incr(r, key).Result()
 				if err != nil {
 					return web.Fail(err)
 				}
@@ -98,9 +98,9 @@ func TestHandlersCommandsAndTestsShareAConnectionsClient(t *testing.T) {
 	client.Command("views:count").AssertSuccessful()
 
 	ctx := client.Context()
-	first, second := redis.Default(ctx), redis.Connection(ctx, "default")
+	first, second := redis.From(ctx), redis.Connection(ctx, "default")
 	if first != second {
-		t.Error("Default and Connection(default) returned different clients")
+		t.Error("From and Connection(default) returned different clients")
 	}
 	if views, err := first.Get(ctx, key).Int(); views != 2 || err != nil {
 		t.Errorf("the test's client read %d views (%v), want the handler's and the command's 2", views, err)
@@ -181,7 +181,7 @@ func TestTheRedisCacheStoreKeepsValuesAndLocksApart(t *testing.T) {
 	if err := cache.Put(ctx, "theme", "dark", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	lock := cache.Lock(ctx, "reports", time.Minute)
+	lock := cache.Lock("reports", time.Minute)
 	if ok, err := lock.Acquire(ctx); !ok || err != nil {
 		t.Fatalf("acquiring returned %v, %v", ok, err)
 	}
@@ -204,7 +204,7 @@ func TestTheRedisCacheStoreKeepsValuesAndLocksApart(t *testing.T) {
 	if has, _ := cache.Has(ctx, "theme"); has {
 		t.Error("the value survived a flush")
 	}
-	if ok, _ := cache.Lock(ctx, "reports", time.Minute).Acquire(ctx); ok {
+	if ok, _ := cache.Lock("reports", time.Minute).Acquire(ctx); ok {
 		t.Error("a flush released the lock, want it kept on the default connection")
 	}
 }
@@ -320,8 +320,8 @@ func TestAddingAConnectionAtRuntime(t *testing.T) {
 	key := cfg.Cache.Prefix + "runtime"
 	before := redis.Connection(ctx, "default")
 
-	redis.From(ctx).Add("reports", config.RedisConnection{URL: cfg.Redis.Connections["default"].URL, DB: cacheDB})
-	redis.From(ctx).Add("default", config.RedisConnection{URL: cfg.Redis.Connections["default"].URL, DB: cacheDB})
+	redis.Manager(ctx).Add("reports", config.RedisConnection{URL: cfg.Redis.Connections["default"].URL, DB: cacheDB})
+	redis.Manager(ctx).Add("default", config.RedisConnection{URL: cfg.Redis.Connections["default"].URL, DB: cacheDB})
 
 	if err := redis.Connection(ctx, "reports").Set(ctx, key, "seen", time.Minute).Err(); err != nil {
 		t.Fatal(err)
@@ -505,7 +505,7 @@ func TestCommandsAreSpansWithTheirServerAndDatabase(t *testing.T) {
 	ctx, span := tracing.Start(client.Context(), "request")
 	// The first command dials, and go-redis sends HELLO and its other
 	// handshake commands on the new connection through the client's hooks.
-	c := redis.Default(ctx)
+	c := redis.From(ctx)
 	if err := c.Set(ctx, "redistest_handshake", "1", time.Minute).Err(); err != nil {
 		t.Fatal(err)
 	}

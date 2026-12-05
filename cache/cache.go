@@ -11,7 +11,7 @@
 //		return db.Table("users").Count(ctx)
 //	})
 //
-// Use [Named] to access a specific configured store, or [Memo] to cache reads
+// Use [Use] to access a specific configured store, or [Memo] to cache reads
 // in memory for the duration of a single request or job attempt.
 package cache
 
@@ -100,6 +100,9 @@ type Cache struct {
 	// itself, which names the cache's values in a unit of work's [Memos].
 	root *Cache
 	memo bool
+	// name is the store selected by [Use], or "" for a lazy default cache (from
+	// [Memo] or [Lock]) or a resolved cache (where store != nil).
+	name string
 }
 
 // New creates a [Cache] backed by store that prepends prefix to every cache
@@ -116,7 +119,7 @@ func New(store Store, prefix string) *Cache {
 // the same key return the memoized value or miss without hitting the backing
 // store:
 //
-//	settings := cache.Memo(r)
+//	settings := cache.Memo()
 //	theme, ok, err := settings.Get[string](r, "settings:theme") // Reads the store.
 //	theme, ok, err = settings.Get[string](r, "settings:theme")  // Returns the memoized value.
 //
@@ -124,10 +127,39 @@ func New(store Store, prefix string) *Cache {
 // memo entries, and [Cache.Flush] clears all memoized entries for c. Reading
 // through a memoized cache panics if ctx does not carry an application scope.
 func (c *Cache) Memo() *Cache {
-	return &Cache{store: c.store, prefix: c.prefix, root: c.root, memo: true}
+	return &Cache{store: c.store, prefix: c.prefix, root: c.root, memo: true, name: c.name}
 }
 
-// Store returns the underlying [Store] used by c.
+// Resolve returns c itself if it is already backed by a [Store], or resolves a
+// lazy cache from [Use] or [Memo] against the application in ctx.
+func (c *Cache) Resolve(ctx context.Context) *Cache {
+	return c.in(ctx)
+}
+
+// in returns c, or for a lazy cache from [Use], [Memo], or [Lock], the
+// resolved cache in the application that ctx carries.
+func (c *Cache) in(ctx context.Context) *Cache {
+	if c.store != nil {
+		return c
+	}
+	var resolved *Cache
+	switch {
+	case c.name != "":
+		resolved = named(ctx, c.name)
+	case c.memo:
+		resolved = from(ctx, "cache.Memo")
+	default:
+		resolved = from(ctx, "cache.Lock")
+	}
+	if c.memo {
+		return resolved.Memo()
+	}
+
+	return resolved
+}
+
+// Store returns the underlying [Store] used by c. For a lazy cache returned by
+// [Use] or [Memo], call [Cache.Resolve] first.
 func (c *Cache) Store() Store {
 	return c.store
 }
@@ -178,6 +210,7 @@ func (c *Cache) Many[T any](ctx context.Context, keys ...string) (map[string]T, 
 // PutMany encodes and stores each key-value pair in values for ttl. When ttl
 // is zero or negative, PutMany removes all keys in values instead.
 func (c *Cache) PutMany(ctx context.Context, values map[string]any, ttl time.Duration) error {
+	c = c.in(ctx)
 	if ttl <= 0 {
 		for key := range values {
 			if err := c.Forget(ctx, key); err != nil {
@@ -231,6 +264,7 @@ func (c *Cache) Has(ctx context.Context, key string) (bool, error) {
 // Put encodes value as JSON and stores it under key for ttl. When ttl is zero
 // or negative, Put removes key instead.
 func (c *Cache) Put(ctx context.Context, key string, value any, ttl time.Duration) error {
+	c = c.in(ctx)
 	if ttl <= 0 {
 		return c.Forget(ctx, key)
 	}
@@ -255,6 +289,7 @@ func (c *Cache) Add(ctx context.Context, key string, value any, ttl time.Duratio
 // key does not exist. It reports whether the swap succeeded. When ttl is zero
 // or negative, CompareAndSwap returns false and a nil error without writing.
 func (c *Cache) CompareAndSwap(ctx context.Context, key string, old, value any, ttl time.Duration) (bool, error) {
+	c = c.in(ctx)
 	if ttl <= 0 {
 		return false, nil
 	}
@@ -278,6 +313,7 @@ func (c *Cache) CompareAndSwap(ctx context.Context, key string, old, value any, 
 // and reports whether key existed. When ttl is zero or negative, Touch removes
 // key if it exists and reports whether it was present.
 func (c *Cache) Touch(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	c = c.in(ctx)
 	if ttl <= 0 {
 		had, err := c.Has(ctx, key)
 		if err != nil || !had {
@@ -310,6 +346,7 @@ func (c *Cache) Touch(ctx context.Context, key string, ttl time.Duration) (bool,
 // decrement. If key does not exist, Increment returns 0, false, nil. If the
 // stored value is not an integer, Increment returns [ErrNotInteger].
 func (c *Cache) Increment(ctx context.Context, key string, by int64) (int64, bool, error) {
+	c = c.in(ctx)
 	defer c.forgetMemo(ctx, key)
 
 	return c.ops().Increment(ctx, c.prefix+key, by)
@@ -368,6 +405,7 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 // lock ensures only one caller refreshes a stale key at a time. If a refresh
 // fails, the stale value remains cached and the error is logged.
 func (c *Cache) Flexible[T any](ctx context.Context, key string, fresh, stale time.Duration, fn func(ctx context.Context) (T, error)) (T, error) {
+	c = c.in(ctx)
 	created, found, err := c.Get[int64](ctx, flexibleCreated(key))
 	if err != nil {
 		var zero T
@@ -469,6 +507,7 @@ func flexibleCreated(key string) string {
 
 // Forget deletes key from the cache.
 func (c *Cache) Forget(ctx context.Context, key string) error {
+	c = c.in(ctx)
 	defer c.forgetMemo(ctx, key)
 
 	return c.ops().Forget(ctx, c.prefix+key)
@@ -477,6 +516,7 @@ func (c *Cache) Forget(ctx context.Context, key string) error {
 // Flush removes every cached value in the underlying store, regardless of key
 // prefix.
 func (c *Cache) Flush(ctx context.Context) error {
+	c = c.in(ctx)
 	defer c.forgetMemos(ctx)
 
 	return c.ops().Flush(ctx)
@@ -487,12 +527,22 @@ func (c *Cache) Flush(ctx context.Context) error {
 // [DatabaseStore] also prunes automatically about once an hour, so call Prune
 // when you want expired rows removed right away.
 func (c *Cache) Prune(ctx context.Context) (bool, error) {
+	c = c.in(ctx)
 	pruning, ok := c.store.(PruningStore)
 	if !ok {
 		return false, nil
 	}
 
 	return true, pruning.Prune(ctx)
+}
+
+// ForceReleaseLock deletes the named lock regardless of who holds it. Like
+// [AtomicLock.ForceRelease], it detaches from ctx cancellation.
+func (c *Cache) ForceReleaseLock(ctx context.Context, name string) error {
+	c = c.in(ctx)
+	_, err := c.store.ReleaseLock(context.WithoutCancel(ctx), c.prefix+name, "")
+
+	return err
 }
 
 // decoded returns the key's value as a T, and reports false when the key

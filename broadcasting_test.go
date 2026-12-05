@@ -44,10 +44,24 @@ func reverbConfig() *config.Config {
 	return cfg
 }
 
+type channelUser struct {
+	ID            int64
+	Name          string
+	Email         string
+	Password      string
+	RememberToken string
+}
+
 func channelsApp(t *testing.T, cfg *config.Config, channels func(channel *routing.Channels)) *laraveltest.Client {
 	t.Helper()
 
-	return laraveltest.New(t, laravel.Options{Config: cfg, Routes: laravel.Routes{Channels: channels}})
+	return laraveltest.New(t, laravel.Options{
+		Config: cfg,
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			m.Web.Append(auth.Session[channelUser]{})
+		},
+		Routes: laravel.Routes{Channels: channels},
+	})
 }
 
 func signed(message string) string {
@@ -57,24 +71,31 @@ func signed(message string) string {
 	return "key:" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func subscribe(client *webtest.Client, channel string) *webtest.Response {
+func subscribe(client interface {
+	Post(string, url.Values) *webtest.Response
+}, channel string) *webtest.Response {
 	return client.Post("/broadcasting/auth", url.Values{"socket_id": {"123.456"}, "channel_name": {channel}})
 }
 
 func TestAPrivateChannelsCallbackDecidesWhoSubscribes(t *testing.T) {
 	var orders []string
 	client := channelsApp(t, reverbConfig(), func(channel *routing.Channels) {
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
+		channel.Private("orders.{order}", func(r *web.Request, user *channelUser) (bool, error) {
 			orders = append(orders, r.PathValue("order"))
 
-			return r.PathValue("order") == "42", nil
+			return user.ID == 1 && r.PathValue("order") == "42", nil
 		})
 	})
 
-	subscribe(client.Client, "private-orders.42").AssertOK().
+	// Guests are refused automatically without invoking the callback.
+	subscribe(client.Client, "private-orders.42").AssertForbidden().AssertHeader("Cache-Control", "no-store, private")
+
+	user := channelUser{ID: 1, Name: "Taylor"}
+	authed := client.ActingAs(&user)
+	subscribe(authed, "private-orders.42").AssertOK().
 		AssertHeader("Cache-Control", "no-store, private").
 		AssertJSON(map[string]string{"auth": signed("123.456:private-orders.42")})
-	subscribe(client.Client, "private-orders.7").AssertForbidden().AssertHeader("Cache-Control", "no-store, private")
+	subscribe(authed, "private-orders.7").AssertForbidden().AssertHeader("Cache-Control", "no-store, private")
 
 	if want := []string{"42", "7"}; strings.Join(orders, ",") != strings.Join(want, ",") {
 		t.Errorf("the callback saw the orders %v, want %v", orders, want)
@@ -82,41 +103,53 @@ func TestAPrivateChannelsCallbackDecidesWhoSubscribes(t *testing.T) {
 }
 
 func TestAPresenceChannelsGrantCarriesItsMember(t *testing.T) {
+	called := false
 	client := channelsApp(t, reverbConfig(), func(channel *routing.Channels) {
-		channel.Presence("teams.{team}", func(r *web.Request) (*broadcast.Member, error) {
+		channel.Presence("teams.{team}", func(r *web.Request, user *channelUser) (*broadcast.Member, error) {
+			called = true
 			if r.PathValue("team") != "7" {
 				return nil, nil
 			}
 
-			return &broadcast.Member{ID: "1", Info: map[string]string{"name": "Taylor"}}, nil
+			return &broadcast.Member{ID: "1", Info: map[string]string{"name": user.Name}}, nil
 		})
 	})
 
+	// Guests are refused automatically without invoking the callback.
+	subscribe(client.Client, "presence-teams.7").AssertForbidden()
+	if called {
+		t.Fatal("the presence callback ran for a guest")
+	}
+
+	user := channelUser{ID: 1, Name: "Taylor"}
+	authed := client.ActingAs(&user)
 	data := `{"user_id":"1","user_info":{"name":"Taylor"}}`
-	client.PostJSON("/broadcasting/auth", map[string]string{"socket_id": "123.456", "channel_name": "presence-teams.7"}).
+	authed.PostJSON("/broadcasting/auth", map[string]string{"socket_id": "123.456", "channel_name": "presence-teams.7"}).
 		AssertOK().
 		AssertJSON(map[string]string{"auth": signed("123.456:presence-teams.7:" + data), "channel_data": data})
-	subscribe(client.Client, "presence-teams.8").AssertForbidden()
+	subscribe(authed, "presence-teams.8").AssertForbidden()
 }
 
 func TestSubscriptionsThatNoCallbackAuthorizesAreRefused(t *testing.T) {
 	called := false
 	client := channelsApp(t, reverbConfig(), func(channel *routing.Channels) {
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
+		channel.Private("orders.{order}", func(r *web.Request, _ *channelUser) (bool, error) {
 			called = true
 
 			return true, nil
 		})
-		channel.Private("users.{user}", func(r *web.Request) (bool, error) {
+		channel.Private("users.{user}", func(r *web.Request, _ *channelUser) (bool, error) {
 			_, err := r.PathInt("user")
 
 			return true, err
 		})
-		channel.Private("missing.{id}", func(r *web.Request) (bool, error) {
+		channel.Private("missing.{id}", func(r *web.Request, _ *channelUser) (bool, error) {
 			return true, &db.NotFoundError{Table: "orders"}
 		})
 	})
 
+	user := channelUser{ID: 1, Name: "Taylor"}
+	authed := client.ActingAs(&user)
 	for _, channel := range []string{
 		"orders.42",                  // public channels need no authorization
 		"presence-orders.42",         // registered as private, not presence
@@ -127,7 +160,7 @@ func TestSubscriptionsThatNoCallbackAuthorizesAreRefused(t *testing.T) {
 		"private-users.taylor",       // a parameter that doesn't parse
 		"private-missing.1",          // a parameter with no row
 	} {
-		subscribe(client.Client, channel).AssertForbidden()
+		subscribe(authed, channel).AssertForbidden()
 	}
 	if called {
 		t.Error("the orders callback ran")
@@ -137,17 +170,19 @@ func TestSubscriptionsThatNoCallbackAuthorizesAreRefused(t *testing.T) {
 func TestMalformedAuthorizationRequestsAreBadRequests(t *testing.T) {
 	called := false
 	client := channelsApp(t, reverbConfig(), func(channel *routing.Channels) {
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
+		channel.Private("orders.{order}", func(r *web.Request, _ *channelUser) (bool, error) {
 			called = true
 
 			return true, nil
 		})
 	})
 
-	client.Post("/broadcasting/auth", url.Values{"channel_name": {"private-orders.42"}}).AssertStatus(http.StatusBadRequest)
-	client.Post("/broadcasting/auth", url.Values{"socket_id": {"123.456"}}).AssertStatus(http.StatusBadRequest)
-	client.Post("/broadcasting/auth", url.Values{"socket_id": {"123"}, "channel_name": {"private-orders.42"}}).AssertStatus(http.StatusBadRequest)
-	subscribe(client.Client, "private-orders 42").AssertStatus(http.StatusBadRequest)
+	user := channelUser{ID: 1}
+	authed := client.ActingAs(&user)
+	authed.Post("/broadcasting/auth", url.Values{"channel_name": {"private-orders.42"}}).AssertStatus(http.StatusBadRequest)
+	authed.Post("/broadcasting/auth", url.Values{"socket_id": {"123.456"}}).AssertStatus(http.StatusBadRequest)
+	authed.Post("/broadcasting/auth", url.Values{"socket_id": {"123"}, "channel_name": {"private-orders.42"}}).AssertStatus(http.StatusBadRequest)
+	subscribe(authed, "private-orders 42").AssertStatus(http.StatusBadRequest)
 
 	if called {
 		t.Error("the callback ran for a malformed request")
@@ -157,35 +192,29 @@ func TestMalformedAuthorizationRequestsAreBadRequests(t *testing.T) {
 func TestACallbacksErrorFailsTheSubscription(t *testing.T) {
 	failure := errors.New("the users table is gone")
 	client := channelsApp(t, reverbConfig(), func(channel *routing.Channels) {
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
+		channel.Private("orders.{order}", func(r *web.Request, _ *channelUser) (bool, error) {
 			return false, failure
 		})
 	})
 
-	subscribe(client.Client, "private-orders.42").AssertStatus(http.StatusInternalServerError).AssertReported(failure)
+	user := channelUser{ID: 1}
+	subscribe(client.ActingAs(&user), "private-orders.42").AssertStatus(http.StatusInternalServerError).AssertReported(failure)
 }
 
 func TestUnauthenticatedChannelCallbacksReturnForbiddenEvenWithALoginRoute(t *testing.T) {
-	type member struct {
-		ID            int64
-		Email         string
-		Password      string
-		RememberToken string
-	}
+	called := false
 	client := laraveltest.New(t, laravel.Options{
 		Config: reverbConfig(),
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
-			m.Web.Append(auth.Session[member]{})
+			m.Web.Append(auth.Session[channelUser]{})
 		},
 		Routes: laravel.Routes{
 			Web: func(route *routing.Router, _ *config.Config) {
 				route.Get("/login", func(*web.Request) *web.Response { return web.Text("login") }).Name("login")
 			},
 			Channels: func(channel *routing.Channels) {
-				channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
-					if err := auth.Authenticated(r); err != nil {
-						return false, err
-					}
+				channel.Private("orders.{order}", func(_ *web.Request, _ *channelUser) (bool, error) {
+					called = true
 
 					return true, nil
 				})
@@ -197,16 +226,20 @@ func TestUnauthenticatedChannelCallbacksReturnForbiddenEvenWithALoginRoute(t *te
 	subscribe(client.Client, "private-orders.42").AssertForbidden()
 	client.PostJSON("/broadcasting/auth", map[string]string{"socket_id": "123.456", "channel_name": "private-orders.42"}).
 		AssertForbidden()
+	if called {
+		t.Error("the callback ran for an unauthenticated visitor")
+	}
 }
 
 func TestOnlyAReverbConnectionGrantsSubscriptions(t *testing.T) {
 	cfg := reverbConfig()
 	cfg.Broadcasting.Connection = "log"
 	client := channelsApp(t, cfg, func(channel *routing.Channels) {
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) { return true, nil })
+		channel.Private("orders.{order}", func(_ *web.Request, _ *channelUser) (bool, error) { return true, nil })
 	})
 
-	subscribe(client.Client, "private-orders.42").AssertForbidden()
+	user := channelUser{ID: 1}
+	subscribe(client.ActingAs(&user), "private-orders.42").AssertForbidden()
 }
 
 func TestRefusedSubscriptionsLogWhy(t *testing.T) {
@@ -215,8 +248,11 @@ func TestRefusedSubscriptionsLogWhy(t *testing.T) {
 		client := laraveltest.New(t, laravel.Options{
 			Config: cfg,
 			Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+			Middleware: func(m *laravel.Middleware, _ *config.Config) {
+				m.Web.Append(auth.Session[channelUser]{})
+			},
 			Routes: laravel.Routes{Channels: func(channel *routing.Channels) {
-				channel.Private("orders.{order}", func(r *web.Request) (bool, error) {
+				channel.Private("orders.{order}", func(r *web.Request, _ *channelUser) (bool, error) {
 					return r.PathValue("order") == "42", nil
 				})
 			}},
@@ -238,10 +274,14 @@ func TestRefusedSubscriptionsLogWhy(t *testing.T) {
 	}
 
 	client, logs := refusals(t, reverbConfig())
-	subscribe(client.Client, "private-orders.7").AssertForbidden()
-	subscribe(client.Client, "private-invoices.42").AssertForbidden()
-	subscribe(client.Client, "presence-orders.42").AssertForbidden()
+	user := channelUser{ID: 1}
+	authed := client.ActingAs(&user)
+	subscribe(client.Client, "private-orders.42").AssertForbidden()
+	subscribe(authed, "private-orders.7").AssertForbidden()
+	subscribe(authed, "private-invoices.42").AssertForbidden()
+	subscribe(authed, "presence-orders.42").AssertForbidden()
 
+	logged(t, logs, "private-orders.42", `level=INFO msg="broadcast subscription refused" channel=private-orders.42 reason="the visitor isn't signed in"`)
 	logged(t, logs, "private-orders.7", `level=INFO msg="broadcast subscription refused" channel=private-orders.7 reason="the channel's callback refused the user"`)
 	logged(t, logs, "private-invoices.42", `level=WARN msg="broadcast subscription refused" channel=private-invoices.42 reason="no private channel in Routes.Channels matches it"`)
 	logged(t, logs, "presence-orders.42", `reason="no presence channel in Routes.Channels matches it"`)
@@ -249,7 +289,7 @@ func TestRefusedSubscriptionsLogWhy(t *testing.T) {
 	cfg := reverbConfig()
 	cfg.Broadcasting.Connection = "log"
 	client, logs = refusals(t, cfg)
-	subscribe(client.Client, "private-orders.42").AssertForbidden()
+	subscribe(client.ActingAs(&user), "private-orders.42").AssertForbidden()
 
 	logged(t, logs, "private-orders.42", `level=WARN msg="broadcast subscription refused" channel=private-orders.42 reason="broadcast: the connection \"log\" can't authorize subscriptions: only a Reverb connection can"`)
 }
@@ -259,19 +299,22 @@ func TestChannelsSignWithTheConnectionTheyAreVia(t *testing.T) {
 	cfg.Broadcasting.Connection = "log"
 	client := channelsApp(t, cfg, func(channel *routing.Channels) {
 		channel.Via("reverb")
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) { return true, nil })
+		channel.Private("orders.{order}", func(_ *web.Request, _ *channelUser) (bool, error) { return true, nil })
 	})
 
-	subscribe(client.Client, "private-orders.42").AssertOK().AssertJSON(map[string]string{"auth": signed("123.456:private-orders.42")})
+	user := channelUser{ID: 1}
+	subscribe(client.ActingAs(&user), "private-orders.42").AssertOK().AssertJSON(map[string]string{"auth": signed("123.456:private-orders.42")})
 }
 
 func TestAuthorizationRunsTheWebMiddleware(t *testing.T) {
 	client := channelsApp(t, reverbConfig(), func(channel *routing.Channels) {
-		channel.Private("orders.{order}", func(r *web.Request) (bool, error) { return r.HasSession(), nil })
+		channel.Private("orders.{order}", func(r *web.Request, _ *channelUser) (bool, error) { return r.HasSession(), nil })
 	})
 
-	subscribe(client.Client, "private-orders.42").AssertOK()
-	subscribe(client.Client.WithHeader("Sec-Fetch-Site", "cross-site"), "private-orders.42").AssertStatus(419)
+	user := channelUser{ID: 1}
+	authed := client.ActingAs(&user)
+	subscribe(authed, "private-orders.42").AssertOK()
+	subscribe(authed.WithHeader("Sec-Fetch-Site", "cross-site"), "private-orders.42").AssertStatus(419)
 }
 
 func TestARegisteredChannelPatternMustBeValid(t *testing.T) {
@@ -282,7 +325,7 @@ func TestARegisteredChannelPatternMustBeValid(t *testing.T) {
 					t.Errorf("the pattern %q was registered", pattern)
 				}
 			}()
-			(&routing.Channels{}).Private(pattern, func(*web.Request) (bool, error) { return true, nil })
+			(&routing.Channels{}).Private(pattern, func(*web.Request, *channelUser) (bool, error) { return true, nil })
 		}()
 	}
 }
@@ -656,7 +699,7 @@ type billingChannels struct{}
 
 func (billingChannels) Register(app *laravel.Registrar) error {
 	app.Channels(func(channel *routing.Channels) {
-		channel.Private("billing.invoices.{invoice}", func(r *web.Request) (bool, error) {
+		channel.PrivateRequest("billing.invoices.{invoice}", func(r *web.Request) (bool, error) {
 			return r.PathValue("invoice") == "9", nil
 		})
 	})
@@ -668,14 +711,19 @@ func TestAPackagesChannelsAuthorizeAlongsideTheApplications(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{
 		Config:   reverbConfig(),
 		Packages: []laravel.Package{billingChannels{}},
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			m.Web.Append(auth.Session[channelUser]{})
+		},
 		Routes: laravel.Routes{Channels: func(channel *routing.Channels) {
-			channel.Private("orders.{order}", func(*web.Request) (bool, error) { return true, nil })
+			channel.Private("orders.{order}", func(*web.Request, *channelUser) (bool, error) { return true, nil })
 		}},
 	})
 
-	subscribe(client.Client, "private-billing.invoices.9").AssertOK()
-	subscribe(client.Client, "private-billing.invoices.10").AssertForbidden()
-	subscribe(client.Client, "private-orders.42").AssertOK()
+	user := channelUser{ID: 1}
+	authed := client.ActingAs(&user)
+	subscribe(authed, "private-billing.invoices.9").AssertOK()
+	subscribe(authed, "private-billing.invoices.10").AssertForbidden()
+	subscribe(authed, "private-orders.42").AssertOK()
 
 	alone := laraveltest.New(t, laravel.Options{Config: reverbConfig(), Packages: []laravel.Package{billingChannels{}}})
 	subscribe(alone.Client, "private-billing.invoices.9").AssertOK()

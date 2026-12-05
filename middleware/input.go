@@ -7,10 +7,6 @@ import (
 	"go.laravel.com/web"
 )
 
-// passwordFields are never trimmed, since a password may begin or end with
-// a space.
-var passwordFields = []string{"password", "password_confirmation", "current_password"}
-
 // TrimStrings trims leading and trailing whitespace from every string value in
 // the request input. Password fields (password, password_confirmation, and
 // current_password) at any nesting depth are never trimmed.
@@ -20,15 +16,44 @@ type TrimStrings struct {
 	Except []string
 }
 
+func trimStringsDefault(key string, value any) any {
+	text, ok := value.(string)
+	if !ok || isPasswordField(key) {
+		return value
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == text {
+		return value
+	}
+
+	return trimmed
+}
+
+func convertEmptyStringsDefault(_ string, value any) any {
+	if value != "" {
+		return value
+	}
+
+	return nil
+}
+
 // Handle registers the string-trimming input transform on r and calls next.
 func (m TrimStrings) Handle(r *web.Request, next web.Next) *web.Response {
+	if len(m.Except) == 0 {
+		r.Transform(trimStringsDefault)
+		return next(r)
+	}
 	r.Transform(func(key string, value any) any {
 		text, ok := value.(string)
 		if !ok || isPasswordField(key) || slices.Contains(m.Except, key) {
 			return value
 		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed == text {
+			return value
+		}
 
-		return strings.TrimSpace(text)
+		return trimmed
 	})
 
 	return next(r)
@@ -40,7 +65,7 @@ func isPasswordField(key string) bool {
 		leaf = key[i+1:]
 	}
 
-	return slices.Contains(passwordFields, leaf)
+	return leaf == "password" || leaf == "password_confirmation" || leaf == "current_password"
 }
 
 // ConvertEmptyStrings converts empty string values in the request input to
@@ -53,6 +78,10 @@ type ConvertEmptyStrings struct {
 
 // Handle registers the empty-string input transform on r and calls next.
 func (m ConvertEmptyStrings) Handle(r *web.Request, next web.Next) *web.Response {
+	if len(m.Except) == 0 {
+		r.Transform(convertEmptyStringsDefault)
+		return next(r)
+	}
 	r.Transform(func(key string, value any) any {
 		if value != "" || slices.Contains(m.Except, key) {
 			return value

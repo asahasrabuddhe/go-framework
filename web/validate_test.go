@@ -1049,3 +1049,159 @@ func TestValidationBypassPayloads(t *testing.T) {
 		AssertStatus(http.StatusUnprocessableEntity).
 		AssertInvalid("tags")
 }
+
+type batchGroup struct {
+	Items []int `json:"items"`
+}
+
+func (g *batchGroup) Rules() validation.Rules {
+	return validation.For(g,
+		rule.Field(&g.Items, rule.Each(rule.Min(10))),
+	)
+}
+
+type batchForm struct {
+	Groups map[string]batchGroup `json:"groups"`
+}
+
+func (f *batchForm) Rules() validation.Rules {
+	return validation.For(f)
+}
+
+func TestValidationAndBindingCapAccumulatedErrorBytes(t *testing.T) {
+	c := validateClient[batchForm](t)
+	longKey := strings.Repeat("k", 64<<10)
+
+	// 300 binding failures under a 64 KiB key (~66 KiB body, under the 20 MiB
+	// JSON key cap) stay bounded well below 512 KiB instead of inflating to ~39 MB.
+	badDecodeItems := make([]string, 300)
+	for i := range badDecodeItems {
+		badDecodeItems[i] = "not-a-number"
+	}
+	decodeRes := c.PostJSON("/", map[string]any{
+		"groups": map[string]any{
+			longKey: map[string]any{"items": badDecodeItems},
+		},
+	}).AssertStatus(http.StatusUnprocessableEntity)
+	if n := len(decodeRes.Body); n >= 512<<10 {
+		t.Fatalf("422 bind response too large: %d bytes", n)
+	}
+	type errorBody struct {
+		Errors map[string][]string `json:"errors"`
+	}
+	decodePayload := decodeRes.JSON[errorBody]()
+	if len(decodePayload.Errors) == 0 || len(decodePayload.Errors) >= 10 {
+		t.Fatalf("expected 1..9 bounded bind errors, got %d", len(decodePayload.Errors))
+	}
+
+	// 300 rule failures under the same 64 KiB key are bounded the same way.
+	badRuleItems := make([]int, 300)
+	for i := range badRuleItems {
+		badRuleItems[i] = 1
+	}
+	ruleRes := c.PostJSON("/", map[string]any{
+		"groups": map[string]any{
+			longKey: map[string]any{"items": badRuleItems},
+		},
+	}).AssertStatus(http.StatusUnprocessableEntity)
+	if n := len(ruleRes.Body); n >= 512<<10 {
+		t.Fatalf("422 validation response too large: %d bytes", n)
+	}
+	rulePayload := ruleRes.JSON[errorBody]()
+	if len(rulePayload.Errors) == 0 || len(rulePayload.Errors) >= 10 {
+		t.Fatalf("expected 1..9 bounded rule errors, got %d", len(rulePayload.Errors))
+	}
+
+	// Valid values under the same long key pass cleanly.
+	validItems := make([]int, 300)
+	for i := range validItems {
+		validItems[i] = 10
+	}
+	c.PostJSON("/", map[string]any{
+		"groups": map[string]any{
+			longKey: map[string]any{"items": validItems},
+		},
+	}).AssertNoContent()
+}
+
+func TestValidateIntoAndQueryIntoAcceptInlineRules(t *testing.T) {
+	c := client(t, func(r *web.Request) *web.Response {
+		var form struct {
+			Name string `json:"name"`
+		}
+		err := r.ValidateInto(&form,
+			rule.Field(&form.Name, rule.Required, rule.Max(10)),
+		)
+		if err != nil {
+			return web.Fail(err)
+		}
+
+		return web.Text(form.Name)
+	})
+
+	c.PostJSON("/", map[string]any{"name": "Acme"}).AssertOK().AssertSee("Acme")
+	c.PostJSON("/", map[string]any{"name": ""}).AssertStatus(http.StatusUnprocessableEntity).
+		AssertJSONPath("errors.name.0", "The name field is required.")
+	c.PostJSON("/", map[string]any{"name": "WayTooLongTeamName"}).AssertStatus(http.StatusUnprocessableEntity).
+		AssertJSONPath("errors.name.0", "The name field must not be greater than 10 characters.")
+
+	bagClient := client(t, func(r *web.Request) *web.Response {
+		var form struct {
+			Name string `json:"name"`
+		}
+		if err := r.ValidateInInto("rename", &form, rule.Field(&form.Name, rule.Required)); err != nil {
+			var inputErr *web.InputError
+			if errors.As(err, &inputErr) {
+				return web.Text(inputErr.Bag)
+			}
+			return web.Fail(err)
+		}
+
+		return web.NoContent()
+	})
+	bagClient.PostJSON("/", map[string]any{}).AssertOK().AssertSee("rename")
+
+	queryClient := client(t, func(r *web.Request) *web.Response {
+		params := struct {
+			Page   int    `json:"page"`
+			Status string `json:"status"`
+		}{Page: 1}
+		err := r.QueryInto(&params,
+			rule.Field(&params.Page, rule.Min(1)),
+			rule.Field(&params.Status, rule.Required, rule.In("open", "closed")),
+		)
+		if err != nil {
+			return web.Fail(err)
+		}
+
+		return web.JSON(params)
+	})
+	queryClient.GetJSON("/?status=open&page=3").AssertOK().AssertJSON(map[string]any{"page": 3, "status": "open"})
+	queryClient.GetJSON("/?status=open&page=0").AssertOK().AssertJSON(map[string]any{"page": 1, "status": "open"})
+	queryClient.GetJSON("/").AssertStatus(http.StatusBadRequest).AssertJSONPath("errors.status.0", "The status field is required.")
+}
+
+func TestValidateSeesNoFieldsInARequestWithoutABody(t *testing.T) {
+	c := client(t, func(r *web.Request) *web.Response {
+		var form struct {
+			Quantity int    `json:"quantity"`
+			Note     string `json:"note"`
+		}
+		err := r.ValidateInto(&form,
+			rule.Field(&form.Quantity, rule.Min(1)),
+			rule.Field(&form.Note, rule.Filled),
+		)
+		if err != nil {
+			return web.Fail(err)
+		}
+
+		return web.NoContent()
+	}).WithHeader("Accept", "application/json")
+
+	// A DELETE without a body reaches the handler with http.NoBody, as
+	// net/http serves any request that sends no body.
+	c.Delete("/").AssertNoContent()
+	c.PostJSON("/", map[string]any{}).AssertNoContent()
+	c.PostJSON("/", map[string]any{"quantity": 0, "note": ""}).AssertStatus(http.StatusUnprocessableEntity).
+		AssertInvalid("quantity", "note")
+}

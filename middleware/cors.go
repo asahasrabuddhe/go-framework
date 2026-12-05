@@ -52,7 +52,10 @@ type HandleCORS struct {
 }
 
 // defaultCORSPaths are the paths that a HandleCORS without Paths opens.
-var defaultCORSPaths = []string{"api/*"}
+var (
+	defaultCORSPaths   = []string{"api/*"}
+	defaultCORSHandler = cors.New((HandleCORS{}).options())
+)
 
 // Handle responds to CORS preflight requests and attaches Access-Control
 // headers for requests matching m.Paths.
@@ -63,6 +66,19 @@ func (m HandleCORS) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 	if !r.Is(paths...) {
 		return next(r)
+	}
+
+	// Non-OPTIONS requests without an Origin header only receive Vary: Origin
+	// from rs/cors, so skip allocating a corsWriter and running the CORS engine.
+	if r.Method != http.MethodOptions && len(r.Header["Origin"]) == 0 {
+		res := next(r)
+		if existing := res.Header["Vary"]; len(existing) == 0 {
+			res.Header["Vary"] = []string{"Origin"}
+		} else {
+			res.Header["Vary"] = append([]string{"Origin"}, existing...)
+		}
+
+		return res
 	}
 
 	// The CORS handler only sets headers, and answers a preflight with a
@@ -102,6 +118,12 @@ func (w *corsWriter) Write(p []byte) (int, error) { return len(p), nil }
 // time they're seen. Settings are compared by content, so a HandleCORS that
 // is copied or rebuilt with the same settings shares one handler.
 func (m HandleCORS) handler() *cors.Cors {
+	if len(m.AllowedOrigins) == 0 && len(m.AllowedOriginPatterns) == 0 &&
+		len(m.AllowedMethods) == 0 && len(m.AllowedHeaders) == 0 &&
+		len(m.ExposedHeaders) == 0 && m.MaxAge == 0 && !m.AllowCredentials {
+		return defaultCORSHandler
+	}
+
 	key := m.hash()
 	if cached, ok := corsHandlers.Load(key); ok && cached.(*corsHandler).settings.same(m) {
 		return cached.(*corsHandler).cors

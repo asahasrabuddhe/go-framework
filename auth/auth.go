@@ -13,7 +13,7 @@
 // using plain policy functions:
 //
 //	func UpdatePost(post *models.Post) auth.Ability[models.User] {
-//		return func(user *models.User) error {
+//		return func(_ context.Context, user *models.User) error {
 //			return auth.Allow(user.ID == post.UserID)
 //		}
 //	}

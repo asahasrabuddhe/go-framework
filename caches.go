@@ -24,7 +24,7 @@ func cacheStore(cfg *config.Config, conn, lockConn *db.DB, redisConnections *red
 	return cache.New(store, cfg.Cache.Prefix), err
 }
 
-// namedCaches returns the function behind cache.Named. It opens each store
+// namedCaches returns the function behind cache.Use. It opens each store
 // once, the first time it's named, and gives appCache for the store that
 // CACHE_STORE names, so both reach the same values.
 func namedCaches(cfg *config.Config, conn, lockConn *db.DB, redisConnections *redis.Connections, packages map[string]cache.Store, appCache *cache.Cache) func(name string) (*cache.Cache, error) {
@@ -38,7 +38,7 @@ func namedCaches(cfg *config.Config, conn, lockConn *db.DB, redisConnections *re
 		if c, ok := opened[name]; ok {
 			return c, nil
 		}
-		store, err := stores.open(name, "cache.Named is given")
+		store, err := stores.open(name, "cache.Use is given")
 		if err != nil {
 			return nil, err
 		}

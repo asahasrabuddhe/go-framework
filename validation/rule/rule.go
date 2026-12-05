@@ -24,23 +24,56 @@ import (
 	"slices"
 	"strconv"
 
+	"go.laravel.com/internal/dot"
 	"go.laravel.com/validation"
+)
+
+func init() {
+	dot.RuleSkipResolve = func(r any) bool {
+		c, ok := r.(Check)
+		return ok && c.otherPtr == nil
+	}
+}
+
+type sizeOp uint8
+
+const (
+	sizeOpNone sizeOp = iota
+	sizeOpMin
+	sizeOpMax
+	sizeOpBetween
+	sizeOpEq
+)
+
+type stringListOp uint8
+
+const (
+	stringListNone stringListOp = iota
+	stringListIn
+	stringListNotIn
 )
 
 // Check is a built-in [validation.Rule] whose error message can be customized
 // with [Check.Message].
 type Check struct {
-	name      string
-	implicit  bool
-	message   string
-	otherPtr  any
-	otherPath string
-	passes    func(f validation.Field) bool
-	passesCtx func(ctx context.Context, f validation.Field) bool
-	passesRef func(f validation.Field, other string) bool
+	name         string
+	implicit     bool
+	sizeOp       sizeOp
+	boundAKind   numBoundKind
+	boundBKind   numBoundKind
+	stringListOp stringListOp
+	message      string
+	otherPtr     any
+	otherPath    string
+	passes       func(f validation.Field) bool
+	passesCtx    func(ctx context.Context, f validation.Field) bool
+	passesRef    func(f validation.Field, other string) bool
 	// replace returns the values of the message's placeholders.
 	replace    func(f validation.Field) map[string]string
 	replaceRef func(f validation.Field, other string) map[string]string
+	boundA     uint64
+	boundB     uint64
+	stringList []string
 }
 
 // Message returns a copy of c that reports text instead of the rule's default
@@ -56,6 +89,10 @@ func (c Check) Message(text string) Check {
 func (c Check) Validate(ctx context.Context, f validation.Field) error {
 	var ok bool
 	switch {
+	case c.sizeOp != sizeOpNone:
+		ok = c.checkSize(f)
+	case c.stringListOp != stringListNone:
+		ok = c.checkStringList(f)
 	case c.passesRef != nil:
 		if c.otherPath == "" && c.otherPtr != nil {
 			panic(fmt.Sprintf("validation: rule.%s must be used inside validation.For", c.name))
@@ -71,9 +108,12 @@ func (c Check) Validate(ctx context.Context, f validation.Field) error {
 	}
 
 	failure := &validation.Failure{Rule: c.name, Message: c.message}
-	if c.replaceRef != nil {
+	switch {
+	case c.sizeOp != sizeOpNone:
+		failure.Replace = c.sizeReplace()
+	case c.replaceRef != nil:
 		failure.Replace = c.replaceRef(f, c.otherPath)
-	} else if c.replace != nil {
+	case c.replace != nil:
 		failure.Replace = c.replace(f)
 	}
 

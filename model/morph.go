@@ -59,7 +59,7 @@ func FindMorph[I any](ctx context.Context, name string, key any) (I, error) {
 	}
 
 	found := reflect.New(t)
-	err := db.Table(s.table).Select(s.table+".*").Where(s.table+"."+s.key.Column, "=", key).FirstInto(ctx, found.Interface())
+	err := db.Table(s.table).Select(s.columns...).Where(s.table+"."+s.key.Column, "=", key).FirstInto(ctx, found.Interface())
 	if err != nil {
 		return zero, err
 	}
@@ -166,18 +166,20 @@ func (s *schema) hasMorphOn(conn *db.DB, q *db.Query, r *relation, exists bool, 
 	}
 	keys := func(m morphModel) *db.Query {
 		related := schemaFor(m.typ)
-		sub := db.Table(related.table).Select(related.table + "." + related.key.Column)
+		sub := db.Table(related.table)
 		if query != nil {
 			sub, _ = query(sub)
 		}
 
-		return sub
+		return sub.Reselect(related.table + "." + related.key.Column + " as laravel_key").Reorder()
 	}
 
 	if exists {
 		return q.WhereGroup(func(g *db.Query) *db.Query {
 			for i, m := range models {
-				refers := func(g *db.Query) *db.Query { return g.Where(typeColumn, "=", m.name).WhereIn(keyColumn, keys(m)) }
+				refers := func(g *db.Query) *db.Query {
+					return whereExists(g.Where(typeColumn, "=", m.name), keyColumn, keys(m))
+				}
 				if i == 0 {
 					g = g.WhereGroup(refers)
 				} else {
@@ -189,19 +191,15 @@ func (s *schema) hasMorphOn(conn *db.DB, q *db.Query, r *relation, exists bool, 
 		})
 	}
 
-	return q.WhereGroup(func(g *db.Query) *db.Query {
-		return g.WhereNull(typeColumn).
-			OrWhereGroup(func(g *db.Query) *db.Query { return g.WhereNull(keyColumn) }).
-			OrWhereGroup(func(g *db.Query) *db.Query {
-				for _, m := range models {
-					g = g.WhereGroup(func(g *db.Query) *db.Query {
-						return g.Where(typeColumn, "<>", m.name).OrWhereGroup(func(g *db.Query) *db.Query { return g.WhereNotIn(keyColumn, keys(m)) })
-					})
-				}
+	for _, m := range models {
+		sub := db.TableSub(keys(m), "laravel_exists").
+			SelectRaw("1").
+			Where(typeColumn, "=", m.name).
+			WhereColumn("laravel_exists.laravel_key", "=", keyColumn)
+		q = q.WhereNotExists(sub)
+	}
 
-				return g
-			})
-	})
+	return q
 }
 
 // loadMorph loads r, a morph_to relationship, into models with one query
@@ -235,7 +233,7 @@ func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relat
 			continue
 		}
 		related := schemaFor(m.typ)
-		q := db.Table(related.table).Select(related.table+".*").WhereIn(related.table+"."+related.key.Column, keys[m.name])
+		q := db.Table(related.table).Select(related.columns...).WhereIn(related.table+"."+related.key.Column, keys[m.name])
 		var nested loading
 		if query := g.queryFor(m.typ); query != nil {
 			q, nested = query(q)

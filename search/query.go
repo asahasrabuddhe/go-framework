@@ -424,9 +424,7 @@ func (b *Builder[T]) database(ctx context.Context, ix *index) *model.Builder[T] 
 	dialect := db.From(ctx).Dialect()
 	q, blank := b.filtered(ix), strings.TrimSpace(b.terms) == ""
 	if !blank {
-		q = q.WhereGroup(func(q *model.Builder[T]) *model.Builder[T] {
-			return matching(q, ix, b.terms, dialect)
-		})
+		q = matching(q, ix, b.terms, dialect)
 	}
 
 	if columns := ix.fullText(); !blank && len(b.orders) == 0 && len(columns) > 0 && dialect != db.SQLite {
@@ -486,25 +484,51 @@ func indexedQuery[T any]() *model.Builder[T] {
 // The terms' %, _, and \ match as typed.
 func matching[T any](q *model.Builder[T], ix *index, terms string, dialect db.Dialect) *model.Builder[T] {
 	escaped := likeEscaper.Replace(terms)
+	var likes []Field
 	var fullText []string
 	for _, f := range ix.Fields {
 		switch {
 		case f.Match == NoMatch, !ix.columns[f.Column]:
 		case f.Match == FullText && dialect != db.SQLite:
 			fullText = append(fullText, f.Column)
-		case f.Match == Prefix:
-			q = q.OrWhereRaw(like(dialect, ix.table+"."+f.Column), escaped+"%", likeEscape)
 		default:
-			q = q.OrWhereRaw(like(dialect, ix.table+"."+f.Column), "%"+escaped+"%", likeEscape)
+			likes = append(likes, f)
 		}
 	}
-	if len(fullText) > 0 {
-		q = q.OrWhereGroup(func(q *model.Builder[T]) *model.Builder[T] {
-			return q.WhereFullText(db.FullText{Columns: fullText, Terms: terms})
-		})
+	applyLikes := func(q *model.Builder[T]) *model.Builder[T] {
+		for _, f := range likes {
+			pattern := "%" + escaped + "%"
+			if f.Match == Prefix {
+				pattern = escaped + "%"
+			}
+			q = q.OrWhereRaw(like(dialect, ix.table+"."+f.Column), pattern, likeEscape)
+		}
+
+		return q
+	}
+	if dialect == db.Postgres && len(fullText) > 0 && len(likes) > 0 {
+		// On PostgreSQL, ORing a full-text predicate with an unindexed like
+		// keeps the full-text index unused and runs to_tsvector on every row.
+		// Unioning the filtered keys lets each branch use its own indexes,
+		// pushes outer filters into both scans, and spills cleanly on common
+		// terms.
+		keys := q.Reorder()
+		likeKeys := keys.WhereGroup(applyLikes).Select(ix.Key.Column)
+		fullTextKeys := keys.WhereFullText(db.FullText{Columns: fullText, Terms: terms}).Select(ix.Key.Column)
+
+		return indexedQuery[T]().WhereIn(ix.Key.Column, likeKeys.Union(fullTextKeys))
 	}
 
-	return q
+	return q.WhereGroup(func(q *model.Builder[T]) *model.Builder[T] {
+		q = applyLikes(q)
+		if len(fullText) > 0 {
+			q = q.OrWhereGroup(func(q *model.Builder[T]) *model.Builder[T] {
+				return q.WhereFullText(db.FullText{Columns: fullText, Terms: terms})
+			})
+		}
+
+		return q
+	})
 }
 
 // likeEscape is the escape character of the like patterns that matching

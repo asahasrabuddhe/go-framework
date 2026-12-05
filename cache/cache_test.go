@@ -875,11 +875,17 @@ func TestTheApplicationsCacheIsReachedFromACommandAndATestsContext(t *testing.T)
 	if raw, _ := own.Get(t.Context(), cfg.Cache.Prefix+"greeting"); string(raw) != `"hello"` {
 		t.Errorf("the application's store holds %s, want the command's \"hello\"", raw)
 	}
-	if ok, err := cache.Lock(ctx, "reports", time.Minute).Acquire(ctx); !ok || err != nil {
+	if ok, err := cache.Lock("reports", time.Minute).Acquire(ctx); !ok || err != nil {
 		t.Fatalf("acquiring the lock returned %t, %v", ok, err)
 	}
 	if ok, _ := own.AcquireLock(t.Context(), cfg.Cache.Prefix+"reports", "another owner", time.Minute); ok {
 		t.Error("the lock wasn't held in the application's store")
+	}
+	if err := cache.ForceReleaseLock(ctx, "reports"); err != nil {
+		t.Fatalf("ForceReleaseLock returned %v", err)
+	}
+	if ok, err := cache.Lock("reports", time.Minute).Acquire(ctx); !ok || err != nil {
+		t.Fatalf("acquiring after ForceReleaseLock returned %t, %v", ok, err)
 	}
 
 	defer func() {
@@ -935,7 +941,7 @@ func TestCacheStoreAndNamedReachTheApplicationsOwnStores(t *testing.T) {
 	if err := cache.Put(ctx, "theme", "dark", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.Named(ctx, "reports").Put(ctx, "monthly", "ready", time.Minute); err != nil {
+	if err := cache.Use("reports").Put(ctx, "monthly", "ready", time.Minute); err != nil {
 		t.Fatal(err)
 	}
 
@@ -943,7 +949,7 @@ func TestCacheStoreAndNamedReachTheApplicationsOwnStores(t *testing.T) {
 		t.Errorf("the store CACHE_STORE names holds %s, want \"dark\"", raw)
 	}
 	if raw, _ := reports.Get(t.Context(), cfg.Cache.Prefix+"monthly"); string(raw) != `"ready"` {
-		t.Errorf("the store Named(reports) reached holds %s, want \"ready\"", raw)
+		t.Errorf("the store Use(reports) reached holds %s, want \"ready\"", raw)
 	}
 }
 

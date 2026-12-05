@@ -875,6 +875,15 @@ func TestForwardedHeadersCountOnlyFromTrustedProxies(t *testing.T) {
 	trusting.Proxies = proxies
 	forwarded(webtest.New(t, trusting)).AssertSee(`198.51.100.7 https://shop.example.com "203.0.113.9, 198.51.100.7, 10.0.0.2"`)
 
+	// "*" trusts only the calling proxy, so the visitor can't pick its
+	// address by sending X-Forwarded-For itself.
+	anyProxy, _ := kernel(describe)
+	anyProxy.Proxies, _ = web.ParseProxies("*")
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.RemoteAddr = "10.0.0.5:4000"
+	request.Header.Set("X-Forwarded-For", "198.51.100.9, 203.0.113.7, 10.0.0.5")
+	webtest.New(t, anyProxy).Do(request).AssertSee(`203.0.113.7 `)
+
 	if _, err := web.ParseProxies("10.0.0.0/8", "not-an-address"); err == nil {
 		t.Error("ParseProxies accepted not-an-address")
 	}
@@ -1079,6 +1088,114 @@ func TestTransformCleansQueryAndBodySeparately(t *testing.T) {
 
 	client(t, handler).PostJSON("/?q=+shoes+", map[string]any{"names": []string{" a ", "b "}, "password": " secret "}).
 		AssertJSON(map[string]any{"q": "shoes", "names": []string{"a", "b"}, "password": " secret "})
+}
+
+func TestATransformAddedWithinATimeoutKeepsTheEarlierTransforms(t *testing.T) {
+	type params struct {
+		Email string `json:"email"`
+	}
+	lowercase := web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+		r.Transform(func(key string, value any) any {
+			if text, ok := value.(string); ok && key == "email" {
+				return strings.ToLower(text)
+			}
+
+			return value
+		})
+
+		return next(r)
+	})
+	route := web.Handler(func(r *web.Request) *web.Response {
+		return web.Text("ok")
+	}).Through(lowercase).Within(time.Second, errors.New("too slow"))
+	readsTheQueryAfterwards := web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+		res := next(r)
+		query, err := r.Query[params]()
+		if err != nil {
+			return web.Fail(err)
+		}
+
+		return res.WithHeader("X-Email", query.Email)
+	})
+
+	client(t, route.Through(middleware.TrimStrings{}, readsTheQueryAfterwards)).
+		Get("/?email=+Taylor@Laravel.com+").
+		AssertOK().
+		AssertHeader("X-Email", "taylor@laravel.com")
+
+	// Zero transforms before Within, one added inside, one added afterwards.
+	addsSuffixAfterwards := web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+		res := next(r)
+		r.Transform(func(key string, value any) any {
+			if text, ok := value.(string); ok && key == "email" {
+				return text + "!"
+			}
+
+			return value
+		})
+		query, err := r.Query[params]()
+		if err != nil {
+			return web.Fail(err)
+		}
+
+		return res.WithHeader("X-Email", query.Email)
+	})
+	client(t, route.Through(addsSuffixAfterwards)).
+		Get("/?email=Taylor@Laravel.com").
+		AssertOK().
+		AssertHeader("X-Email", "taylor@laravel.com!")
+
+	// A timed-out handler adding a transform (both within the inline slots
+	// and past the overflow threshold) cannot race with or leak into the
+	// outer request's transforms.
+	for _, beforeCount := range []int{1, 3} {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		slow := web.Handler(func(r *web.Request) *web.Response {
+			defer close(done)
+			close(started)
+			<-release
+			r.Transform(func(key string, value any) any {
+				if text, ok := value.(string); ok && key == "email" {
+					return "leaked:" + text
+				}
+
+				return value
+			})
+
+			return web.Text("late")
+		}).Within(10*time.Millisecond, errors.New("too slow"))
+
+		var before []web.Middleware
+		for range beforeCount {
+			before = append(before, middleware.TrimStrings{})
+		}
+		outer := web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+			res := next(r)
+			<-started
+			close(release)
+			r.Transform(func(key string, value any) any {
+				if text, ok := value.(string); ok && key == "email" {
+					return strings.ToLower(text)
+				}
+
+				return value
+			})
+			query, err := r.Query[params]()
+			if err != nil {
+				return web.Fail(err)
+			}
+
+			return res.WithHeader("X-Email", query.Email)
+		})
+
+		client(t, slow.Through(append(before, outer)...)).
+			Get("/?email=+Taylor@Laravel.com+").
+			AssertStatus(http.StatusServiceUnavailable).
+			AssertHeader("X-Email", "taylor@laravel.com")
+		<-done
+	}
 }
 
 func TestTheQueryStringIsCleanedAndIgnoresTheBody(t *testing.T) {
@@ -1525,6 +1642,22 @@ func TestContentNegotiation(t *testing.T) {
 
 	// A script that accepts anything gets JSON.
 	c.WithHeader("X-Requested-With", "XMLHttpRequest").WithHeader("Accept", "*/*").Get("/").AssertSee("expects=true wants=false")
+}
+
+func TestPrefetchRequests(t *testing.T) {
+	c := client(t, func(r *web.Request) *web.Response { return web.Text(strconv.FormatBool(r.IsPrefetch())) })
+
+	for header, want := range map[string]string{
+		"Purpose: prefetch":               "true",
+		"Sec-Purpose: prefetch":           "true",
+		"Sec-Purpose: prefetch;prerender": "true",
+		"Sec-Purpose: prefetchable":       "false",
+	} {
+		name, value, _ := strings.Cut(header, ": ")
+		if got := c.WithHeader(name, value).Get("/").Body; got != want {
+			t.Errorf("%s gives %s, want %s", header, got, want)
+		}
+	}
 }
 
 func TestResponses(t *testing.T) {

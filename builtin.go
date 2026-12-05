@@ -31,8 +31,6 @@ func (a *App) commands(program string) []Command {
 		&listCommand{all},
 		&serveCommand{app: a},
 		&reverbStartCommand{app: a},
-		&downCommand{app: a},
-		&upCommand{app: a},
 		&routeListCommand{app: a},
 		&keyGenerateCommand{app: a},
 		&cacheClearCommand{app: a},

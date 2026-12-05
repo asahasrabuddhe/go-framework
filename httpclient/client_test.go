@@ -5,11 +5,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -416,6 +418,45 @@ func TestUnreachableHostsAreConnectionErrors(t *testing.T) {
 	var failed *httpclient.ConnectionError
 	if !errors.As(err, &failed) || failed.Timeout() {
 		t.Errorf("err = %v, want a connection error", err)
+	}
+}
+
+func TestConnectTimeoutsReuseConnections(t *testing.T) {
+	var accepted atomic.Int32
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+	client := httpclient.New(httpclient.Options{})
+
+	before := runtime.NumGoroutine()
+	for range 20 {
+		if _, err := client.ConnectTimeout(5*time.Second).Get(t.Context(), server.URL); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if accepted.Load() != 1 {
+		t.Errorf("opened %d connections, want 1", accepted.Load())
+	}
+	if after := runtime.NumGoroutine(); after > before+5 {
+		t.Errorf("goroutines grew from %d to %d", before, after)
+	}
+}
+
+func TestConnectTimeoutsLimitDialing(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+
+	_, err := httpclient.New(httpclient.Options{}).ConnectTimeout(time.Nanosecond).Get(t.Context(), server.URL)
+
+	var failed *httpclient.ConnectionError
+	if !errors.As(err, &failed) || !failed.Timeout() {
+		t.Errorf("err = %v, want a timeout", err)
 	}
 }
 

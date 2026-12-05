@@ -436,6 +436,15 @@ func TestCommandLinesSplitAsAShellSplitsThem(t *testing.T) {
 	}
 }
 
+func TestBackslashesInDoubleQuotesSplitAsAShellSplitsThem(t *testing.T) {
+	s := newSchedule(nil, nil, nil)
+	task := s.Command(`reports:import "C:\data\in.csv" "say \"hi\"" "cost \$5" "a\\b" "\d+" C:\\data`)
+	want := []string{`C:\data\in.csv`, `say "hi"`, `cost $5`, `a\b`, `\d+`, `C:\data`}
+	if strings.Join(task.args, "|") != strings.Join(want, "|") {
+		t.Errorf("split into %q, want %q", task.args, want)
+	}
+}
+
 type lockSpyStore struct {
 	*cache.MemoryStore
 	acquires int

@@ -258,6 +258,17 @@ func (l *local) deleteDirectory(_ context.Context, name string) error {
 	}
 	defer root.Close()
 
+	info, err := root.Stat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
 	return root.RemoveAll(name)
 }
 

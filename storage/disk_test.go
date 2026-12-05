@@ -143,10 +143,10 @@ func TestReadingAndWriting(t *testing.T) {
 			t.Errorf("Get = %q, want the second Put's contents", got)
 		}
 
-		metadata, err := disk.Metadata(ctx, path)
+		metadata, err := disk.Stat(ctx, path)
 		must(t, err)
 		if metadata.Size != 21 || !strings.HasPrefix(metadata.ContentType, "text/csv") || time.Since(metadata.LastModified) > time.Minute {
-			t.Errorf("Metadata = %+v, want 21 bytes of text/csv modified just now", metadata)
+			t.Errorf("Stat = %+v, want 21 bytes of text/csv modified just now", metadata)
 		}
 
 		if exists, err := disk.Exists(ctx, path); err != nil || !exists {
@@ -263,6 +263,29 @@ func TestDirectories(t *testing.T) {
 		}
 		if exists, err := disk.DirectoryExists(ctx, dir+"/b"); err != nil || exists {
 			t.Errorf("DirectoryExists(b) after DeleteDirectory = %v, %v", exists, err)
+		}
+	})
+}
+
+func TestDeleteDirectoryLeavesFiles(t *testing.T) {
+	eachDisk(t, func(t *testing.T, disk *storage.Disk, dir string) {
+		ctx := t.Context()
+		report := dir + "/report.txt"
+		must(t, disk.Put(ctx, report, []byte("important")))
+		must(t, disk.Put(ctx, dir+"/nested/item.txt", []byte("nested")))
+
+		must(t, disk.DeleteDirectory(ctx, report))
+		if exists, err := disk.Exists(ctx, report); err != nil || !exists {
+			t.Errorf("Exists(report.txt) after DeleteDirectory(report.txt) = %v, %v; want true, nil", exists, err)
+		}
+		must(t, disk.DeleteDirectory(ctx, dir+"/missing"))
+
+		must(t, disk.DeleteDirectory(ctx, dir+"/nested"))
+		if exists, err := disk.DirectoryExists(ctx, dir+"/nested"); err != nil || exists {
+			t.Errorf("DirectoryExists(nested) after DeleteDirectory = %v, %v; want false, nil", exists, err)
+		}
+		if exists, err := disk.Exists(ctx, report); err != nil || !exists {
+			t.Errorf("Exists(report.txt) after deleting sibling directory = %v, %v; want true, nil", exists, err)
 		}
 	})
 }

@@ -1512,6 +1512,75 @@ func TestMimesAcceptsExtensionsAndMIMETypes(t *testing.T) {
 	}
 }
 
+func TestExtensionsMatchesFilenameExtensions(t *testing.T) {
+	csv := stubFile{name: "report.csv", size: 1024, contentType: "text/csv", extension: "csv"}
+	upperCSV := stubFile{name: "REPORT.CSV", size: 1024, contentType: "text/csv", extension: "csv"}
+	png := stubFile{name: "logo.png", size: 1024, contentType: "image/png", extension: "png"}
+	noExt := stubFile{name: "blob", size: 1024, contentType: "", extension: ""}
+
+	type uploadForm struct {
+		Attachment validation.File `json:"attachment"`
+	}
+
+	for _, test := range []struct {
+		name       string
+		extensions []string
+		file       validation.File
+		want       map[string][]string
+	}{
+		{
+			name:       "matches extension without dot",
+			extensions: []string{"csv", "tsv"},
+			file:       csv,
+			want:       map[string][]string{},
+		},
+		{
+			name:       "matches leading dot case-insensitively",
+			extensions: []string{".CSV"},
+			file:       csv,
+			want:       map[string][]string{},
+		},
+		{
+			name:       "matches uppercase filename extension",
+			extensions: []string{".csv"},
+			file:       upperCSV,
+			want:       map[string][]string{},
+		},
+		{
+			name:       "rejects non-matching extension",
+			extensions: []string{"csv"},
+			file:       png,
+			want: map[string][]string{
+				"attachment": {"The attachment field must have one of the following extensions: csv."},
+			},
+		},
+		{
+			name:       "rejects file without extension even when list has empty or dot entries",
+			extensions: []string{"", "."},
+			file:       noExt,
+			want: map[string][]string{
+				"attachment": {"The attachment field must have one of the following extensions: , .."},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var f uploadForm
+			failed := mustValidate(t, validation.For(&f, rule.Field(&f.Attachment, rule.Extensions(test.extensions...))), validation.Input{
+				Target: &f,
+				Files:  map[jsontext.Pointer][]validation.File{"/attachment": {test.file}},
+			})
+
+			got := map[string][]string{}
+			for field, messages := range failed.All() {
+				got[field] = messages
+			}
+			if diff := cmp.Diff(test.want, got); diff != "" {
+				t.Errorf("errors differ (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 type mapMember struct {
 	Role                 string                       `json:"role"`
 	InviteCode           string                       `json:"invite_code"`

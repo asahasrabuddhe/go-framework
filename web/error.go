@@ -20,6 +20,7 @@ import (
 	"go.laravel.com/internal/reason"
 	"go.laravel.com/internal/telemetry"
 	"go.laravel.com/validation"
+	"go.laravel.com/vite"
 )
 
 // ErrShutdown is the context cancellation cause used when the server's
@@ -480,7 +481,7 @@ func (k *Kernel) errorResponse(r *Request, err error, caller uintptr) *Response 
 	default:
 		message = reason.Page(status, message)
 		if res = k.errorView(r, status, message); res == nil {
-			res = HTML(errorPage(status, message))
+			res = HTML(errorPage(status, message, vite.CSPNonce(r)))
 		}
 	}
 	res.Status = status
@@ -594,15 +595,17 @@ func errorJSON(err error, message string, detail *errorDetail) map[string]any {
 	return body
 }
 
-var errorTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.Status}} {{.Reason}}</title><style>body{margin:0}{{.Style}}</style></head><body><div class="laravel-error"><div class="center"><strong>{{.Status}}</strong><span>{{.Message}}</span></div></div></body></html>`))
+var errorTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.Status}} {{.Reason}}</title><style{{with .Nonce}} nonce="{{.}}"{{end}}>body{margin:0}{{.Style}}</style></head><body><div class="laravel-error"><div class="center"><strong>{{.Status}}</strong><span>{{.Message}}</span></div></div></body></html>`))
 
-// errorPage returns the built-in page for status, which shows message.
-func errorPage(status int, message string) string {
+// errorPage returns the built-in page for status, which shows message. Its
+// inline style carries nonce, the request's Content Security Policy nonce, if
+// one is set.
+func errorPage(status int, message, nonce string) string {
 	page := struct {
-		Status          int
-		Reason, Message string
-		Style           template.CSS
-	}{status, reason.Phrase(status), message, template.CSS(errorStyle)}
+		Status                 int
+		Reason, Message, Nonce string
+		Style                  template.CSS
+	}{status, reason.Phrase(status), message, nonce, template.CSS(errorStyle)}
 
 	var html strings.Builder
 	errorTemplate.Execute(&html, page)

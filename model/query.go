@@ -56,7 +56,7 @@ func Query[T any]() *Builder[T] {
 func query[T any]() *Builder[T] {
 	s := schemaOf[T]()
 
-	return &Builder[T]{schema: s, query: db.Table(s.table).Select(s.table + ".*")}
+	return &Builder[T]{schema: s, query: s.baseQuery}
 }
 
 // On returns a copy of the builder that runs its query and loads eager
@@ -543,7 +543,7 @@ func (b *Builder[T]) ToSQL(ctx context.Context) (string, []any, error) {
 func (b *Builder[T]) Get(ctx context.Context) ([]T, error) {
 	ctx = b.context(ctx)
 	models, err := b.get(ctx, b.query)
-	if err != nil {
+	if err != nil || len(models) == 0 || (len(b.loading.loads) == 0 && len(b.loading.aggregates) == 0) {
 		return models, err
 	}
 
@@ -558,7 +558,7 @@ func (b *Builder[T]) get(ctx context.Context, q *db.Query) ([]T, error) {
 	}
 
 	models := []T{}
-	rows := reflect.New(reflect.SliceOf(b.schema.rowType(reflect.TypeFor[T]()))).Elem()
+	rows := reflect.New(b.schema.cachedRowSliceType()).Elem()
 	if err := q.GetInto(ctx, rows.Addr().Interface()); err != nil {
 		return models, err
 	}
@@ -607,6 +607,19 @@ func (b *Builder[T]) Sole(ctx context.Context) (T, error) {
 func (b *Builder[T]) one(ctx context.Context, limit int) (T, error) {
 	ctx = b.context(ctx)
 	var m T
+	if limit == 1 && b.schema.join == nil {
+		var err error
+		m, err = b.query.First[T](ctx)
+		if err != nil {
+			return m, err
+		}
+		if len(b.loading.loads) == 0 && len(b.loading.aggregates) == 0 {
+			return m, nil
+		}
+
+		return m, b.load(ctx, []reflect.Value{reflect.ValueOf(&m).Elem()})
+	}
+
 	models, err := b.get(ctx, b.query.Limit(limit))
 	switch {
 	case err != nil:
@@ -617,6 +630,9 @@ func (b *Builder[T]) one(ctx context.Context, limit int) (T, error) {
 		return m, &db.MultipleRowsError{Table: b.schema.table}
 	}
 	m = models[0]
+	if len(b.loading.loads) == 0 && len(b.loading.aggregates) == 0 {
+		return m, nil
+	}
 
 	return m, b.load(ctx, []reflect.Value{reflect.ValueOf(&m).Elem()})
 }

@@ -59,7 +59,7 @@ type Post struct {
 }
 
 func UpdatePost(post *Post) auth.Ability[User] {
-	return func(user *User) error {
+	return func(_ context.Context, user *User) error {
 		if user.IsAdmin || user.ID == post.UserID {
 			return nil
 		}
@@ -69,7 +69,7 @@ func UpdatePost(post *Post) auth.Ability[User] {
 }
 
 func ViewPost(post *Post) auth.GuestAbility[User] {
-	return func(user *User) error {
+	return func(_ context.Context, user *User) error {
 		if post.Draft && (user == nil || user.ID != post.UserID) {
 			return auth.DenyAsNotFound()
 		}
@@ -607,12 +607,22 @@ func TestAbilitiesDecideForUsersAndGuests(t *testing.T) {
 	client.ActingAs(&author).Get(ownPosts + "?draft").AssertOK().AssertSee("view, edit")
 	client.ActingAs(&admin).Get(ownPosts).AssertSee("view, edit")
 
-	if ok, err := auth.Allows(nil, UpdatePost(&Post{})); ok || err != nil {
+	if ok, err := auth.Allows(client.Context(), nil, UpdatePost(&Post{})); ok || err != nil {
 		t.Errorf("a guest may update a post (%v)", err)
 	}
-	failing := auth.Ability[User](func(*User) error { return errors.New("the database is down") })
-	if ok, err := auth.Allows(&author, failing); ok || err == nil {
+	failing := auth.Ability[User](func(context.Context, *User) error { return errors.New("the database is down") })
+	if ok, err := auth.Allows(client.Context(), &author, failing); ok || err == nil {
 		t.Errorf("a failing ability allowed the action, or its error was lost")
+	}
+	querying := auth.Ability[User](func(ctx context.Context, user *User) error {
+		exists, err := db.Table("users").Where("id", "=", user.ID).Exists(ctx)
+		if err != nil {
+			return err
+		}
+		return auth.Allow(exists)
+	})
+	if ok, err := auth.Allows(client.Context(), &author, querying); !ok || err != nil {
+		t.Errorf("DB-querying ability returned (%v, %v), want (true, nil)", ok, err)
 	}
 }
 
@@ -1079,21 +1089,21 @@ func TestDatabaseSessionsRecordTheUserAndEndWithAPasswordChange(t *testing.T) {
 
 func TestAuthorizeForChecksAnySubject(t *testing.T) {
 	type team struct{ ownerID int64 }
-	manage := func(tm *team) error {
+	manage := func(_ context.Context, tm *team) error {
 		if tm.ownerID == 1 {
 			return nil
 		}
 		return auth.Deny("only the owner can manage the team")
 	}
 
-	if err := auth.AuthorizeFor(&team{ownerID: 1}, manage); err != nil {
+	if err := auth.AuthorizeFor(t.Context(), &team{ownerID: 1}, manage); err != nil {
 		t.Fatalf("AuthorizeFor returned %v, want nil", err)
 	}
-	err := auth.AuthorizeFor(&team{ownerID: 2}, manage)
+	err := auth.AuthorizeFor(t.Context(), &team{ownerID: 2}, manage)
 	if web.StatusOf(err) != http.StatusForbidden {
 		t.Errorf("status = %d (%v), want 403", web.StatusOf(err), err)
 	}
-	if err := auth.AuthorizeFor((*team)(nil), manage); web.StatusOf(err) != http.StatusForbidden {
+	if err := auth.AuthorizeFor(t.Context(), (*team)(nil), manage); web.StatusOf(err) != http.StatusForbidden {
 		t.Errorf("nil subject status = %d (%v), want 403", web.StatusOf(err), err)
 	}
 }

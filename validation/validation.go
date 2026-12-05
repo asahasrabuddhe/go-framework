@@ -59,13 +59,32 @@ type Rule interface {
 	Validate(ctx context.Context, field Field) error
 }
 
+type fieldRuleSpec struct {
+	pattern string
+	rules   []Rule
+}
+
 // Rules holds the validation rules, field labels, and type-mismatch messages
 // for a struct. Build Rules with [For] and [go.laravel.com/validation/rule.Field].
 type Rules struct {
 	set     bool
-	fields  map[string][]Rule
+	fields  []fieldRuleSpec
 	labels  map[string]string
 	invalid map[string]string
+}
+
+func (rs *Rules) fieldRulesPtr(pattern string, capHint int) *[]Rule {
+	for i := range rs.fields {
+		if rs.fields[i].pattern == pattern {
+			return &rs.fields[i].rules
+		}
+	}
+	rs.fields = append(rs.fields, fieldRuleSpec{
+		pattern: pattern,
+		rules:   make([]Rule, 0, capHint),
+	})
+
+	return &rs.fields[len(rs.fields)-1].rules
 }
 
 // File represents an uploaded file inspected by file validation rules.
@@ -99,6 +118,15 @@ type Failure struct {
 // Error returns f.Message if set, or a fallback description naming f.Rule.
 func (f *Failure) Error() string {
 	return cmp.Or(f.Message, "the "+f.Rule+" rule failed")
+}
+
+// Validation stops collecting errors after this many bytes of error keys and
+// messages (always keeping at least the first error), so a large list of bad
+// items or a long key over many items can't inflate a 422 response.
+const maxErrorBytes = 256 << 10
+
+func errorsFull(count, bytes int) bool {
+	return count > 0 && bytes >= maxErrorBytes
 }
 
 // FieldError holds the validation error messages for a single failed field.
@@ -212,6 +240,10 @@ type Input struct {
 	// RuleResolver optionally invokes caller-specific Rules signatures on the
 	// root form, embedded structs, and nested structs.
 	RuleResolver RuleResolver
+	// Fields optionally supplies inline field rules built with
+	// [go.laravel.com/validation/rule.Field] for Target, replacing Target's own
+	// Rules method when non-empty.
+	Fields []FieldRules
 }
 
 // Validate checks target's fields directly, without an HTTP request, and
@@ -266,12 +298,18 @@ func (v Validator) Validate(ctx context.Context, in Input) (Errors, error) {
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
 		panic(fmt.Sprintf("validation: Input.Target must be a non-nil pointer to a struct, not %T", in.Target))
 	}
+	if !v.Rules.set && len(in.Fields) > 0 {
+		v.Rules = forTarget(in.Target, in.Fields...)
+	}
 
 	run, err := v.prepare(in, rv)
 	if err != nil {
 		return nil, err
 	}
-	failed := run.mismatches(in)
+	failed, failedBytes := run.mismatches(in)
+	if errorsFull(len(failed), failedBytes) {
+		return run.ordered(failed), nil
+	}
 
 	// Group expanded matches by concrete pointer so rules from multiple
 	// declarations targeting the same field share Bail state cleanly.
@@ -281,44 +319,71 @@ func (v Validator) Validate(ctx context.Context, in Input) (Errors, error) {
 		place   place
 		leftOut bool
 	}
-	byPointer := map[jsontext.Pointer][]planned{}
-	var order []jsontext.Pointer
+	type plannedBucket struct {
+		ptr   jsontext.Pointer
+		first planned
+		extra []planned
+	}
+	buckets := make([]plannedBucket, 0, len(run.groups))
+	bucketIndex := make(map[jsontext.Pointer]int, len(run.groups))
 
-	for _, g := range run.groups {
-		for _, found := range run.expand(g.base, g.pattern) {
+	addPlanned := func(g ruleGroupEntry, found match) {
+		if len(in.Invalid) > 0 {
 			if hasInvalidAncestor(in.Invalid, found.pointer) {
-				continue
+				return
 			}
 			if failure, invalid := in.Invalid[found.pointer]; invalid && failure.Rule != "required" {
-				continue
+				return
 			}
-			place, _ := walkSegments(run.root, found.segments)
-			leftOut := found.leftOut || (run.hasData && run.leftOut(found.segments, place.sometimes))
-			if len(g.optional) > 0 && run.hasData && run.absent(found.segments, g.optional) {
-				leftOut = true
-			}
-			if leftOut && !run.hasDefaultAt(found.segments) {
-				continue
-			}
-			if _, seen := byPointer[found.pointer]; !seen {
-				order = append(order, found.pointer)
-			}
-			byPointer[found.pointer] = append(byPointer[found.pointer], planned{
-				found:   found,
-				group:   g,
-				place:   place,
-				leftOut: leftOut,
-			})
+		}
+		place, _ := walkSegments(run.root, found.segments, false)
+		leftOut := found.leftOut || (run.hasData && len(place.sometimes) > 0 && run.leftOut(found.segments, place.sometimes))
+		if len(g.optional) > 0 && run.hasData && run.absent(found.segments, g.optional) {
+			leftOut = true
+		}
+		if leftOut && !run.hasDefaultAt(found.segments) {
+			return
+		}
+		item := planned{
+			found:   found,
+			group:   g,
+			place:   place,
+			leftOut: leftOut,
+		}
+		if idx, seen := bucketIndex[found.pointer]; seen {
+			buckets[idx].extra = append(buckets[idx].extra, item)
+		} else {
+			bucketIndex[found.pointer] = len(buckets)
+			buckets = append(buckets, plannedBucket{ptr: found.pointer, first: item})
 		}
 	}
 
-	for _, ptr := range order {
-		entries := byPointer[ptr]
-		bail := slices.ContainsFunc(entries, func(p planned) bool {
-			return slices.ContainsFunc(p.group.rules, isBail)
-		})
+	for _, g := range run.groups {
+		if !strings.Contains(g.pattern, "*") {
+			addPlanned(g, run.expandOneConcrete(g.base, g.pattern))
+			continue
+		}
+		for _, found := range run.expand(g.base, g.pattern) {
+			addPlanned(g, found)
+		}
+	}
+
+	for i := range buckets {
+		if errorsFull(len(failed), failedBytes) {
+			break
+		}
+		b := &buckets[i]
+		bail := slices.ContainsFunc(b.first.group.rules, isBail)
+		if !bail {
+			for j := range b.extra {
+				if slices.ContainsFunc(b.extra[j].group.rules, isBail) {
+					bail = true
+					break
+				}
+			}
+		}
 		var messages []string
-		for _, p := range entries {
+		runPlanned := func(p *planned) (bool, error) {
 			stars := p.found.stars
 			if len(stars) == 0 {
 				stars = p.place.stars
@@ -338,20 +403,51 @@ func (v Validator) Validate(ctx context.Context, in Input) (Errors, error) {
 			}
 			got, stopped, err := run.checkOne(ctx, field, p.group.rules, bail, p.leftOut)
 			if err != nil {
-				return nil, err
+				return false, err
 			}
 			messages = append(messages, got...)
-			if stopped {
-				break
+			return stopped, nil
+		}
+		stopped, err := runPlanned(&b.first)
+		if err != nil {
+			return nil, err
+		}
+		if !stopped {
+			for j := range b.extra {
+				stopped, err = runPlanned(&b.extra[j])
+				if err != nil {
+					return nil, err
+				}
+				if stopped {
+					break
+				}
 			}
 		}
 		if len(messages) > 0 {
+			if failed == nil {
+				failed = map[jsontext.Pointer][]string{}
+			}
+			ptr := b.ptr
+			existing, had := failed[ptr]
+			if !had {
+				failedBytes += len(ptr)
+			}
 			if failure, invalid := in.Invalid[ptr]; invalid && failure.Rule == "required" {
+				for _, msg := range existing {
+					failedBytes -= len(msg)
+				}
 				failed[ptr] = messages
 			} else {
-				failed[ptr] = append(failed[ptr], messages...)
+				failed[ptr] = append(existing, messages...)
+			}
+			for _, msg := range messages {
+				failedBytes += len(msg)
 			}
 		}
+	}
+
+	if len(failed) == 0 {
+		return nil, nil
 	}
 
 	return run.ordered(failed), nil
@@ -363,8 +459,8 @@ func (v Validator) prepare(in Input, rv reflect.Value) (*run, error) {
 	run := newRun(in)
 	own := v.Rules
 	t := rv.Elem().Type()
-	run.checkSchema(t, own.set, false, false, map[reflect.Type]bool{})
-	if !own.set && definesOwnMethod(t, "Rules") {
+	run.checkSchemaCached(t, own.set)
+	if !own.set && structMetaFor(t).hasOwnRules {
 		rs, ok, err := run.rulesOf(in.Target, t)
 		if err != nil {
 			return nil, err
@@ -376,7 +472,7 @@ func (v Validator) prepare(in Input, rv reflect.Value) (*run, error) {
 	if own.set {
 		run.addRules(nil, nil, own, nil)
 	}
-	if err := run.gatherValue(rv, nil, nil, map[uintptr]bool{}); err != nil {
+	if err := run.gatherValue(rv, nil, nil, nil); err != nil {
 		return nil, err
 	}
 
@@ -387,8 +483,9 @@ func (v Validator) prepare(in Input, rv reflect.Value) (*run, error) {
 // the struct fields in in.Target, without running any validation rules.
 func (in Input) Mismatches() Errors {
 	run := newRun(in)
+	failed, _ := run.mismatches(in)
 
-	return run.ordered(run.mismatches(in))
+	return run.ordered(failed)
 }
 
 // newRun returns a run over in with no rules yet.
@@ -411,15 +508,19 @@ func newRun(in Input) *run {
 		root:               root,
 		target:             target,
 		resolver:           in.RuleResolver,
-		counts:             map[repeatKey]map[any]int{},
 		numbers:            in.NumberText,
 		invalidInputs:      in.Invalid,
 	}
 }
 
-// mismatches returns the message of each value in in.Invalid, by pointer.
-func (r *run) mismatches(in Input) map[jsontext.Pointer][]string {
-	failed := map[jsontext.Pointer][]string{}
+// mismatches returns the message of each value in in.Invalid, by pointer,
+// along with the approximate byte size of the accumulated keys and messages.
+func (r *run) mismatches(in Input) (map[jsontext.Pointer][]string, int) {
+	if len(in.Invalid) == 0 {
+		return nil, 0
+	}
+	failed := make(map[jsontext.Pointer][]string, len(in.Invalid))
+	bytes := 0
 	for ptr, failure := range in.Invalid {
 		field := r.field(ptr)
 		if failure.Rule != "required" {
@@ -427,10 +528,12 @@ func (r *run) mismatches(in Input) map[jsontext.Pointer][]string {
 				failure.Message = text
 			}
 		}
-		failed[ptr] = []string{r.message(field, &failure)}
+		msg := r.message(field, &failure)
+		failed[ptr] = []string{msg}
+		bytes += len(field.Path) + len(msg)
 	}
 
-	return failed
+	return failed, bytes
 }
 
 type repeatKey struct {
@@ -494,7 +597,7 @@ func (r *run) hasDefaultAt(segments []string) bool {
 // field returns the field at ptr in the input.
 func (r *run) field(ptr jsontext.Pointer) Field {
 	segments := segmentsOf(ptr)
-	place, _ := walkSegments(r.root, segments)
+	place, _ := walkSegments(r.root, segments, false)
 	value, present := lookupSegments(r.data, segments)
 	path := strings.Join(segments, ".")
 
@@ -538,13 +641,25 @@ func (r *run) absent(segments []string, optional []int) bool {
 }
 
 func (r *run) checkOne(ctx context.Context, field Field, rules []Rule, bail, leftOut bool) (messages []string, stopped bool, err error) {
+	blankChecked := false
+	blank := false
+	checkBlank := func() bool {
+		if !blankChecked {
+			blank = isBlank(field.Value)
+			blankChecked = true
+		}
+		return blank
+	}
+
 	var defVal any
 	hasDefault := false
-	if isBlank(field.Value) && r.defaultsFromTarget {
+	if r.defaultsFromTarget && checkBlank() {
 		if _, invalid := r.invalidInputs[field.pointer]; !invalid {
 			defVal, hasDefault = r.targetDefaultAt(field.segments)
 		}
 	}
+
+	hasQueryCheck := querycheck.From(ctx) != nil
 
 	for _, rule := range rules {
 		if isBail(rule) {
@@ -556,8 +671,10 @@ func (r *run) checkOne(ctx context.Context, field Field, rules []Rule, bail, lef
 			if leftOut {
 				continue
 			}
-			querycheck.RecordImplicit(ctx, field.Path)
-		} else if isBlank(field.Value) {
+			if hasQueryCheck {
+				querycheck.RecordImplicit(ctx, field.Path)
+			}
+		} else if checkBlank() {
 			if !hasDefault {
 				continue
 			}
@@ -591,11 +708,29 @@ func (r *run) checkOne(ctx context.Context, field Field, rules []Rule, bail, lef
 		}
 
 		var reads []string
-		if querycheck.From(ctx) != nil {
-			r.ruleOtherReads = &reads
+		if hasQueryCheck {
+			readsPtr := new([]string)
+			r.ruleOtherReads = readsPtr
+			err := rule.Validate(ctx, field)
+			r.ruleOtherReads = nil
+			if err == nil {
+				continue
+			}
+			reads = *readsPtr
+			failures, ok := extractFailures(err)
+			if !ok {
+				return nil, false, fmt.Errorf("validation: %s: %w", field.Path, err)
+			}
+			querycheck.RecordDeps(ctx, field.Path, reads)
+			for _, failure := range failures {
+				messages = append(messages, r.message(field, failure))
+			}
+			if bail || implicit {
+				return messages, true, nil
+			}
+			continue
 		}
 		err := rule.Validate(ctx, field)
-		r.ruleOtherReads = nil
 		if err == nil {
 			continue
 		}
@@ -604,7 +739,6 @@ func (r *run) checkOne(ctx context.Context, field Field, rules []Rule, bail, lef
 			return nil, false, fmt.Errorf("validation: %s: %w", field.Path, err)
 		}
 
-		querycheck.RecordDeps(ctx, field.Path, reads)
 		for _, failure := range failures {
 			messages = append(messages, r.message(field, failure))
 		}
@@ -685,7 +819,7 @@ func withFiles(in Input, root reflect.Type) map[string]any {
 			continue
 		}
 		segments := segmentsOf(ptr)
-		place, _ := walkSegments(root, segments)
+		place, _ := walkSegments(root, segments, false)
 		var value any = files[0]
 		if len(files) > 1 || kindOfType(place.typ) == List {
 			list := make([]any, len(files))
@@ -732,24 +866,59 @@ func setAt(node any, segments []string, value any) any {
 }
 
 func (r *run) ordered(failed map[jsontext.Pointer][]string) Errors {
-	keys := make(map[jsontext.Pointer][]part, len(failed))
-	for ptr := range failed {
-		place, _ := walkSegments(r.root, segmentsOf(ptr))
-		keys[ptr] = place.key
+	if len(failed) == 0 {
+		return nil
 	}
 
-	ptrs := slices.SortedFunc(maps.Keys(failed), func(a, b jsontext.Pointer) int {
-		return cmp.Or(compareKeys(keys[a], keys[b]), strings.Compare(string(a), string(b)))
-	})
+	type entry struct {
+		ptr  jsontext.Pointer
+		segs []string
+		key  []part
+	}
+	entries := make([]entry, 0, len(failed))
+	if len(failed) == 1 {
+		for ptr := range failed {
+			entries = append(entries, entry{ptr: ptr, segs: segmentsOf(ptr)})
+		}
+	} else {
+		for ptr := range failed {
+			segs := segmentsOf(ptr)
+			place, _ := walkSegments(r.root, segs, true)
+			entries = append(entries, entry{ptr: ptr, segs: segs, key: place.key})
+		}
+		slices.SortFunc(entries, func(a, b entry) int {
+			return cmp.Or(compareKeys(a.key, b.key), strings.Compare(string(a.ptr), string(b.ptr)))
+		})
+	}
 
-	var fields Errors
-	for _, ptr := range ptrs {
-		path := strings.Join(segmentsOf(ptr), ".")
-		for _, message := range failed[ptr] {
+	fields := make(Errors, 0, len(entries))
+	seen := make(map[string]int, len(entries))
+	bytes := 0
+	for _, e := range entries {
+		var path string
+		if len(e.segs) == 1 {
+			path = e.segs[0]
+		} else {
+			path = strings.Join(e.segs, ".")
+		}
+		idx, exists := seen[path]
+		if !exists && errorsFull(len(fields), bytes) {
+			break
+		}
+		for _, message := range failed[e.ptr] {
+			if !exists {
+				idx = len(fields)
+				seen[path] = idx
+				fields = append(fields, FieldError{Field: path, Messages: []string{message}})
+				bytes += len(path) + len(message)
+				exists = true
+				continue
+			}
 			// A field shows each message once, as in Laravel, even when two
 			// rules or two keys give it the same one.
-			if !slices.Contains(fields.Messages(path), message) {
-				fields.Add(path, message)
+			if !slices.Contains(fields[idx].Messages, message) {
+				fields[idx].Messages = append(fields[idx].Messages, message)
+				bytes += len(message)
 			}
 		}
 	}

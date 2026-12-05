@@ -20,6 +20,7 @@ import (
 
 	"go.laravel.com/config"
 	"go.laravel.com/head"
+	"go.laravel.com/internal/inertiadevtools"
 	"go.laravel.com/view"
 	"go.laravel.com/vite"
 	"go.laravel.com/web"
@@ -170,11 +171,15 @@ func render(r *web.Request, res *web.Response, component string, props Props) er
 		res.Body = encoded
 		res.Header.Set("Content-Type", "application/json")
 		res.Header.Set(headerInertia, "true")
+		inertiadevtools.Page(r, component, encoded)
 
 		return nil
 	}
 
 	res.Body, err = st.rootView(r, p, resolved, encoded)
+	if err == nil {
+		inertiadevtools.Page(r, component, encoded)
+	}
 
 	return err
 }
@@ -268,6 +273,7 @@ func (st *state) rootView(r *web.Request, p *page, props map[string]any, encoded
 		id := html.EscapeString(st.rootID)
 		body = `<script data-page="` + id + `" type="application/json">` + string(encoded) + `</script><div id="` + id + `"></div>`
 	}
+	body += inertiadevtools.Discovery(r)
 	tags = append(tags, foreign(tags, rendered)...)
 
 	return view.Render(r, cmp.Or(st.view, "app"), Root{

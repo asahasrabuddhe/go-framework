@@ -98,6 +98,11 @@ func (e *TimeoutError) Error() string {
 	return fmt.Sprintf("process: `%s` ran past its timeout of %s and was killed", e.Result.Command, e.Timeout) + describe(e.Result)
 }
 
+// TraceSummary describes the timeout without the process's output.
+func (e *TimeoutError) TraceSummary() (string, string) {
+	return "timeout", "the process timed out"
+}
+
 // StartError is returned when a process cannot be started, such as when the
 // executable is missing. It wraps the underlying [os/exec] error, so
 // errors.Is(err, exec.ErrNotFound) detects a missing binary.

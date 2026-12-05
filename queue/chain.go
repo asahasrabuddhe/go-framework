@@ -167,7 +167,9 @@ func (q *Queue) members(jobs []any) ([]chain, error) {
 			if err != nil {
 				return nil, err
 			}
-			members = append(members, built)
+			if len(built.Jobs) > 0 {
+				members = append(members, built)
+			}
 			continue
 		}
 		links, err := q.links([]any{job})

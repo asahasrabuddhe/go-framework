@@ -118,8 +118,9 @@ func newLinks(page Page, name string) links {
 // url returns the URL of the page whose parameter's value is value, with
 // the other parameters in their order.
 func (l links) url(value string) string {
+	path, fragment, hasFragment := strings.Cut(l.path, "#")
 	separator := "?"
-	if strings.Contains(l.path, "?") {
+	if strings.Contains(path, "?") {
 		separator = "&"
 	}
 	var query strings.Builder
@@ -130,7 +131,12 @@ func (l links) url(value string) string {
 	}
 	query.WriteString(url.QueryEscape(l.name) + "=" + url.QueryEscape(value))
 
-	return l.path + separator + query.String()
+	link := path + separator + query.String()
+	if hasFragment {
+		link += "#" + fragment
+	}
+
+	return link
 }
 
 // with returns l with values added to its query, each key replacing the

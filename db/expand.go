@@ -30,6 +30,29 @@ func In(values any) Expr {
 // elements returns the elements of a slice or an array, or false for any
 // other value.
 func elements(values any) ([]any, bool) {
+	switch s := values.(type) {
+	case []any:
+		return s, true
+	case []int64:
+		out := make([]any, len(s))
+		for i, v := range s {
+			out[i] = v
+		}
+		return out, true
+	case []int:
+		out := make([]any, len(s))
+		for i, v := range s {
+			out[i] = v
+		}
+		return out, true
+	case []string:
+		out := make([]any, len(s))
+		for i, v := range s {
+			out[i] = v
+		}
+		return out, true
+	}
+
 	list := reflect.ValueOf(values)
 	if list.Kind() != reflect.Slice && list.Kind() != reflect.Array {
 		return nil, false

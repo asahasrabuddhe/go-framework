@@ -20,31 +20,93 @@ import (
 // parameters are not checked.
 type Constraint func(value string) bool
 
-var (
-	number       = regexp.MustCompile(`^[0-9]+$`)
-	alpha        = regexp.MustCompile(`^[a-zA-Z]+$`)
-	alphaNumeric = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
-	uuid         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	ulid         = regexp.MustCompile(`^[0-7][0-9a-hjkmnp-tv-zA-HJKMNP-TV-Z]{25}$`)
-)
-
 // Number matches non-empty ASCII digit strings, such as "42".
-func Number(value string) bool { return number.MatchString(value) }
+func Number(value string) bool {
+	if len(value) == 0 {
+		return false
+	}
+	for i := range len(value) {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
 
 // Alpha matches non-empty ASCII letter strings, such as "taylor".
-func Alpha(value string) bool { return alpha.MatchString(value) }
+func Alpha(value string) bool {
+	if len(value) == 0 {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z') {
+			return false
+		}
+	}
+
+	return true
+}
 
 // AlphaNumeric matches non-empty ASCII letter and digit strings, such as
 // "abc123".
-func AlphaNumeric(value string) bool { return alphaNumeric.MatchString(value) }
+func AlphaNumeric(value string) bool {
+	if len(value) == 0 {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9') {
+			return false
+		}
+	}
+
+	return true
+}
 
 // UUID matches a canonical UUID in any letter case, such as
 // "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d".
-func UUID(value string) bool { return uuid.MatchString(value) }
+func UUID(value string) bool {
+	if len(value) != 36 {
+		return false
+	}
+	if value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+		return false
+	}
+	for i := range 36 {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := value[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return false
+		}
+	}
+
+	return true
+}
 
 // ULID matches a canonical ULID in any letter case, such as
 // "01ARZ3NDEKTSV4RRFFQ69G5FAV".
-func ULID(value string) bool { return ulid.MatchString(value) }
+func ULID(value string) bool {
+	if len(value) != 26 {
+		return false
+	}
+	if value[0] < '0' || value[0] > '7' {
+		return false
+	}
+	for i := 1; i < 26; i++ {
+		c := value[i]
+		if !('0' <= c && c <= '9' ||
+			'a' <= c && c <= 'h' || 'j' <= c && c <= 'k' || 'm' <= c && c <= 'n' || 'p' <= c && c <= 't' || 'v' <= c && c <= 'z' ||
+			'A' <= c && c <= 'H' || 'J' <= c && c <= 'K' || 'M' <= c && c <= 'N' || 'P' <= c && c <= 'T' || 'V' <= c && c <= 'Z') {
+			return false
+		}
+	}
+
+	return true
+}
 
 // In returns a [Constraint] that accepts only exact matches from values:
 //
