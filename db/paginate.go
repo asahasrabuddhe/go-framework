@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -31,7 +32,7 @@ func (q *Query) Paginate[T any](ctx context.Context, page pagination.Page) (*pag
 // custom loader to hydrate models and eager-loaded relationships.
 func (q *Query) PaginateFunc[T any](ctx context.Context, page pagination.Page, get func(context.Context, *Query) ([]T, error)) (*pagination.Paginator[T], error) {
 	counted := q.clone()
-	counted.limit, counted.offset = nil, 0
+	counted.limit, counted.hasLimit, counted.offset = 0, false, 0
 	total, err := counted.Count(ctx)
 	if err != nil {
 		return nil, err
@@ -287,33 +288,41 @@ func (q *Query) cursorPage(orders []order, cursor pagination.Cursor, backwards b
 // as a subquery.
 func everyQuery(q *Query, add func(g *Query) *Query) *Query {
 	c := q.grouped().WhereGroup(add)
-	for i, u := range c.unions {
-		member := u.query
-		if member.limit != nil || member.offset > 0 {
-			member = TableSub(member, "laravel_cursor")
+	if len(c.unions) > 0 {
+		c.unions = slices.Clone(c.unions)
+		for i, u := range c.unions {
+			member := u.query
+			if member.hasLimit || member.offset > 0 {
+				member = TableSub(member, "laravel_cursor")
+			}
+			c.unions[i].query = everyQuery(member, add)
 		}
-		c.unions[i].query = everyQuery(member, add)
 	}
 
 	return c
 }
 
 // past adds the condition that a row comes past values in the order: past
-// the first column's value, or equal to it and past the rest.
+// the first column's value, or equal to it and past the rest. PostgreSQL
+// can't start an index scan from that or, so it would read and discard
+// every row before the cursor. The condition also bounds the first column
+// on its own, as in a <= ? and (a < ? or (a = ? and id < ?)), which matches
+// the same rows and lets the scan start at the cursor.
 func past(q *Query, orders []order, values map[string]any, backwards bool) *Query {
 	o := orders[0]
 	operator := ">"
 	if o.desc != backwards {
 		operator = "<"
 	}
-	q = q.Where(o.column, operator, values[o.column])
 	if len(orders) == 1 {
-		return q
+		return q.Where(o.column, operator, values[o.column])
 	}
 
-	return q.OrWhereGroup(func(g *Query) *Query {
-		return g.Where(o.column, "=", values[o.column]).WhereGroup(func(g *Query) *Query {
-			return past(g, orders[1:], values, backwards)
+	return q.Where(o.column, operator+"=", values[o.column]).WhereGroup(func(g *Query) *Query {
+		return g.Where(o.column, operator, values[o.column]).OrWhereGroup(func(g *Query) *Query {
+			return g.Where(o.column, "=", values[o.column]).WhereGroup(func(g *Query) *Query {
+				return past(g, orders[1:], values, backwards)
+			})
 		})
 	})
 }
@@ -383,4 +392,4 @@ func cursorValueOf(v reflect.Value) (any, error) {
 	return nil, fmt.Errorf("a cursor can't hold a %s", v.Type())
 }
 
-var errNullCursor = fmt.Errorf("a row holds NULL in it, and a cursor can't place a row past NULL: order by columns that can't be NULL")
+var errNullCursor = errors.New("a row holds NULL in it, and a cursor can't place a row past NULL: order by columns that can't be NULL")

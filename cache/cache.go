@@ -11,7 +11,7 @@
 //		return db.Table("users").Count(ctx)
 //	})
 //
-// Use [Named] to access a specific configured store, or [Memo] to cache reads
+// Use [Use] to access a specific configured store, or [Memo] to cache reads
 // in memory for the duration of a single request or job attempt.
 package cache
 
@@ -90,6 +90,10 @@ type PruningStore interface {
 	Prune(ctx context.Context) error
 }
 
+// ErrNotInteger is returned by [Increment] or [Store.Increment] when the
+// existing value stored under a key cannot be parsed as a base-10 integer.
+var ErrNotInteger = errors.New("cache: the value isn't an integer")
+
 // Cache reads and writes JSON-encoded values in a [Store] with a key prefix so
 // multiple applications can share one backend without collisions. All methods
 // on Cache are safe for concurrent use.
@@ -100,6 +104,9 @@ type Cache struct {
 	// itself, which names the cache's values in a unit of work's [Memos].
 	root *Cache
 	memo bool
+	// name is the store selected by [Use], or "" for a lazy default cache (from
+	// [Memo] or [Lock]) or a resolved cache (where store != nil).
+	name string
 }
 
 // New creates a [Cache] backed by store that prepends prefix to every cache
@@ -116,7 +123,7 @@ func New(store Store, prefix string) *Cache {
 // the same key return the memoized value or miss without hitting the backing
 // store:
 //
-//	settings := cache.Memo(r)
+//	settings := cache.Memo()
 //	theme, ok, err := settings.Get[string](r, "settings:theme") // Reads the store.
 //	theme, ok, err = settings.Get[string](r, "settings:theme")  // Returns the memoized value.
 //
@@ -124,10 +131,33 @@ func New(store Store, prefix string) *Cache {
 // memo entries, and [Cache.Flush] clears all memoized entries for c. Reading
 // through a memoized cache panics if ctx does not carry an application scope.
 func (c *Cache) Memo() *Cache {
-	return &Cache{store: c.store, prefix: c.prefix, root: c.root, memo: true}
+	return &Cache{store: c.store, prefix: c.prefix, root: c.root, memo: true, name: c.name}
 }
 
-// Store returns the underlying [Store] used by c.
+// Resolve returns c itself if it is already backed by a [Store], or resolves a
+// lazy cache from [Use] or [Memo] against the application in ctx.
+func (c *Cache) Resolve(ctx context.Context) *Cache {
+	if c.store != nil {
+		return c
+	}
+	var resolved *Cache
+	switch {
+	case c.name != "":
+		resolved = named(ctx, c.name)
+	case c.memo:
+		resolved = from(ctx, "cache.Memo")
+	default:
+		resolved = from(ctx, "cache.Lock")
+	}
+	if c.memo {
+		return resolved.Memo()
+	}
+
+	return resolved
+}
+
+// Store returns the underlying [Store] used by c. For a lazy cache returned by
+// [Use] or [Memo], call [Cache.Resolve] first.
 func (c *Cache) Store() Store {
 	return c.store
 }
@@ -175,9 +205,44 @@ func (c *Cache) Many[T any](ctx context.Context, keys ...string) (map[string]T, 
 	return values, nil
 }
 
+// Pull reads and decodes key like [Cache.Get], then removes it from the cache.
+// If key is missing, Pull returns the zero value of T, false, and a nil error.
+func (c *Cache) Pull[T any](ctx context.Context, key string) (T, bool, error) {
+	value, ok, err := c.Get[T](ctx, key)
+	if err != nil || !ok {
+		return value, ok, err
+	}
+
+	return value, true, c.Forget(ctx, key)
+}
+
+// Has reports whether key currently exists in the cache.
+func (c *Cache) Has(ctx context.Context, key string) (bool, error) {
+	raw, err := c.read(ctx, key, nil)
+
+	return raw != nil, err
+}
+
+// Put encodes value as JSON and stores it under key for ttl. When ttl is zero
+// or negative, Put removes key instead.
+func (c *Cache) Put(ctx context.Context, key string, value any, ttl time.Duration) error {
+	c = c.Resolve(ctx)
+	if ttl <= 0 {
+		return c.Forget(ctx, key)
+	}
+	raw, err := encode(key, value)
+	if err != nil {
+		return err
+	}
+	defer c.forgetMemo(ctx, key)
+
+	return c.ops().Put(ctx, c.prefix+key, raw, ttl)
+}
+
 // PutMany encodes and stores each key-value pair in values for ttl. When ttl
 // is zero or negative, PutMany removes all keys in values instead.
 func (c *Cache) PutMany(ctx context.Context, values map[string]any, ttl time.Duration) error {
+	c = c.Resolve(ctx)
 	if ttl <= 0 {
 		for key := range values {
 			if err := c.Forget(ctx, key); err != nil {
@@ -210,39 +275,6 @@ func (c *Cache) PutMany(ctx context.Context, values map[string]any, ttl time.Dur
 	return nil
 }
 
-// Pull reads and decodes key like [Cache.Get], then removes it from the cache.
-// If key is missing, Pull returns the zero value of T, false, and a nil error.
-func (c *Cache) Pull[T any](ctx context.Context, key string) (T, bool, error) {
-	value, ok, err := c.Get[T](ctx, key)
-	if err != nil || !ok {
-		return value, ok, err
-	}
-
-	return value, true, c.Forget(ctx, key)
-}
-
-// Has reports whether key currently exists in the cache.
-func (c *Cache) Has(ctx context.Context, key string) (bool, error) {
-	raw, err := c.read(ctx, key, nil)
-
-	return raw != nil, err
-}
-
-// Put encodes value as JSON and stores it under key for ttl. When ttl is zero
-// or negative, Put removes key instead.
-func (c *Cache) Put(ctx context.Context, key string, value any, ttl time.Duration) error {
-	if ttl <= 0 {
-		return c.Forget(ctx, key)
-	}
-	raw, err := encode(key, value)
-	if err != nil {
-		return err
-	}
-	defer c.forgetMemo(ctx, key)
-
-	return c.ops().Put(ctx, c.prefix+key, raw, ttl)
-}
-
 // Add stores value under key for ttl only if key does not currently exist, and
 // reports whether the value was stored. When concurrent callers race on the
 // same key, only one succeeds.
@@ -255,6 +287,7 @@ func (c *Cache) Add(ctx context.Context, key string, value any, ttl time.Duratio
 // key does not exist. It reports whether the swap succeeded. When ttl is zero
 // or negative, CompareAndSwap returns false and a nil error without writing.
 func (c *Cache) CompareAndSwap(ctx context.Context, key string, old, value any, ttl time.Duration) (bool, error) {
+	c = c.Resolve(ctx)
 	if ttl <= 0 {
 		return false, nil
 	}
@@ -278,6 +311,7 @@ func (c *Cache) CompareAndSwap(ctx context.Context, key string, old, value any, 
 // and reports whether key existed. When ttl is zero or negative, Touch removes
 // key if it exists and reports whether it was present.
 func (c *Cache) Touch(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	c = c.Resolve(ctx)
 	if ttl <= 0 {
 		had, err := c.Has(ctx, key)
 		if err != nil || !had {
@@ -310,6 +344,7 @@ func (c *Cache) Touch(ctx context.Context, key string, ttl time.Duration) (bool,
 // decrement. If key does not exist, Increment returns 0, false, nil. If the
 // stored value is not an integer, Increment returns [ErrNotInteger].
 func (c *Cache) Increment(ctx context.Context, key string, by int64) (int64, bool, error) {
+	c = c.Resolve(ctx)
 	defer c.forgetMemo(ctx, key)
 
 	return c.ops().Increment(ctx, c.prefix+key, by)
@@ -368,6 +403,7 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 // lock ensures only one caller refreshes a stale key at a time. If a refresh
 // fails, the stale value remains cached and the error is logged.
 func (c *Cache) Flexible[T any](ctx context.Context, key string, fresh, stale time.Duration, fn func(ctx context.Context) (T, error)) (T, error) {
+	c = c.Resolve(ctx)
 	created, found, err := c.Get[int64](ctx, flexibleCreated(key))
 	if err != nil {
 		var zero T
@@ -402,6 +438,43 @@ func (c *Cache) Flexible[T any](ctx context.Context, key string, fresh, stale ti
 	return value, c.putFlexible(ctx, key, value, stale)
 }
 
+// Forget deletes key from the cache.
+func (c *Cache) Forget(ctx context.Context, key string) error {
+	c = c.Resolve(ctx)
+	defer c.forgetMemo(ctx, key)
+
+	return c.ops().Forget(ctx, c.prefix+key)
+}
+
+// Flush removes every cached value in the underlying store, regardless of key
+// prefix.
+func (c *Cache) Flush(ctx context.Context) error {
+	c = c.Resolve(ctx)
+	defer c.forgetMemos(ctx)
+
+	return c.ops().Flush(ctx)
+}
+
+// Prune deletes expired values and locks immediately if the underlying store
+// implements [PruningStore], reporting whether pruning was supported.
+// [DatabaseStore] also prunes automatically about once an hour, so call Prune
+// when you want expired rows removed right away.
+func (c *Cache) Prune(ctx context.Context) (bool, error) {
+	c = c.Resolve(ctx)
+	pruning, ok := c.store.(PruningStore)
+	if !ok {
+		return false, nil
+	}
+
+	return true, pruning.Prune(ctx)
+}
+
+// ForceReleaseLock deletes the named lock regardless of who holds it. Like
+// [AtomicLock.ForceRelease], it detaches from ctx cancellation.
+func (c *Cache) ForceReleaseLock(ctx context.Context, name string) error {
+	return c.RestoreLock(name, "").ForceRelease(ctx)
+}
+
 type background interface {
 	Background(ctx context.Context, work func(ctx context.Context) error)
 }
@@ -427,14 +500,7 @@ func (c *Cache) refreshFlexible[T any](ctx context.Context, key string, created 
 		}
 	}()
 
-	lock := c.Lock("laravel:flexible:lock:"+key, max(stale, time.Second))
-	err := func() error {
-		acquired, err := lock.Acquire(ctx)
-		if err != nil || !acquired {
-			return err
-		}
-		defer lock.Release(ctx)
-
+	_, err := c.Lock("laravel:flexible:lock:"+key, max(stale, time.Second)).Run(ctx, func(ctx context.Context) error {
 		current, _, err := c.Get[int64](ctx, flexibleCreated(key))
 		if err != nil || current != created {
 			return err
@@ -445,14 +511,12 @@ func (c *Cache) refreshFlexible[T any](ctx context.Context, key string, created 
 		}
 
 		return c.putFlexible(ctx, key, value, stale)
-	}()
+	})
 	if err != nil {
 		scope.Logger(ctx).ErrorContext(telemetry.LoggingError(ctx, err), fmt.Sprintf("refreshing the cache key %s failed: %v", key, err))
 	}
 }
 
-// putFlexible stores a value that [Cache.Flexible] computed, with when it
-// computed it.
 func (c *Cache) putFlexible(ctx context.Context, key string, value any, stale time.Duration) error {
 	if err := c.Put(ctx, key, value, stale); err != nil {
 		return err
@@ -465,34 +529,6 @@ func (c *Cache) putFlexible(ctx context.Context, key string, value any, stale ti
 // the key's value, in Unix milliseconds.
 func flexibleCreated(key string) string {
 	return "laravel:flexible:created:" + key
-}
-
-// Forget deletes key from the cache.
-func (c *Cache) Forget(ctx context.Context, key string) error {
-	defer c.forgetMemo(ctx, key)
-
-	return c.ops().Forget(ctx, c.prefix+key)
-}
-
-// Flush removes every cached value in the underlying store, regardless of key
-// prefix.
-func (c *Cache) Flush(ctx context.Context) error {
-	defer c.forgetMemos(ctx)
-
-	return c.ops().Flush(ctx)
-}
-
-// Prune deletes expired values and locks immediately if the underlying store
-// implements [PruningStore], reporting whether pruning was supported.
-// [DatabaseStore] also prunes automatically about once an hour, so call Prune
-// when you want expired rows removed right away.
-func (c *Cache) Prune(ctx context.Context) (bool, error) {
-	pruning, ok := c.store.(PruningStore)
-	if !ok {
-		return false, nil
-	}
-
-	return true, pruning.Prune(ctx)
 }
 
 // decoded returns the key's value as a T, and reports false when the key
@@ -542,10 +578,6 @@ func encode(key string, value any) ([]byte, error) {
 
 	return raw, nil
 }
-
-// ErrNotInteger is returned by [Increment] or [Store.Increment] when the
-// existing value stored under a key cannot be parsed as a base-10 integer.
-var ErrNotInteger = errors.New("cache: the value isn't an integer")
 
 // incremented returns value, an encoded integer, plus by.
 func incremented(value []byte, by int64) ([]byte, int64, error) {

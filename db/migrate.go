@@ -85,10 +85,11 @@ func (m Migrator) Migrate(ctx context.Context) (int, error) {
 
 // Fresh drops every table and view in the database using
 // [SchemaBuilder.DropAllTables], then runs every migration from scratch and
-// returns the number applied. On PostgreSQL, Fresh also drops the types
-// (enums included), domains, functions, procedures, and sequences that no
-// table owns in the schemas of the search path, so migrations and schema
-// dumps can create them again. It leaves extensions and their objects.
+// returns the number applied. On PostgreSQL, Fresh also drops materialized
+// views, foreign tables, types (enums included), domains, functions,
+// procedures, aggregates, and sequences that no table owns in the schemas of
+// the search path, so migrations and schema dumps can create them again. It
+// leaves extensions and their objects.
 func (m Migrator) Fresh(ctx context.Context) (int, error) {
 	return m.migrate(ctx, true)
 }
@@ -104,13 +105,12 @@ func (m Migrator) migrate(ctx context.Context, fresh bool) (int, error) {
 	defer unlock()
 
 	if fresh {
-		if err := m.DB.Schema().DropAllTables(ctx); err != nil {
-			return 0, err
-		}
 		if m.DB.dialect == Postgres {
-			if err := m.DB.Schema().dropPostgresObjects(ctx); err != nil {
+			if err := m.DB.Schema().dropPostgresAll(ctx); err != nil {
 				return 0, err
 			}
+		} else if err := m.DB.Schema().DropAllTables(ctx); err != nil {
+			return 0, err
 		}
 	}
 	if err := m.createTable(ctx); err != nil {
@@ -326,7 +326,7 @@ func (m Migrator) Status(ctx context.Context) ([]MigrationStatus, error) {
 // in ASCII.
 const migrationLock = 0x6c61726176656c
 
-// lock takes the migration lock on a connection of its own, and returns the
+// lock takes the migration lock in a transaction of its own, and returns the
 // function that releases it. SQLite has no lock that outlives a transaction,
 // so there each migration's transaction holds the write lock instead.
 func (m Migrator) lock(ctx context.Context) (unlock func(), err error) {
@@ -344,8 +344,12 @@ func (m Migrator) lock(ctx context.Context) (unlock func(), err error) {
 	var acquire, release string
 	switch d.dialect {
 	case Postgres:
-		acquire = fmt.Sprintf("select pg_advisory_lock(%d)", migrationLock)
-		release = fmt.Sprintf("select pg_advisory_unlock(%d)", migrationLock)
+		// A pooler such as PgBouncer can run a session lock's unlock on
+		// another server connection and leave the lock held. A transaction
+		// keeps one server connection, and its lock ends with it. The
+		// transaction sits idle while the migrations run, so it turns off
+		// the idle-in-transaction timeout.
+		acquire = fmt.Sprintf("select 1 from set_config('idle_in_transaction_session_timeout', '0', true), pg_advisory_xact_lock(%d)", migrationLock)
 	case MySQL, MariaDB:
 		// A named lock is server-wide, so its name includes the database.
 		name := "left(concat('laravel_migrations:', database()), 64)"
@@ -361,23 +365,30 @@ func (m Migrator) lock(ctx context.Context) (unlock func(), err error) {
 	if err != nil {
 		return nil, d.wrap("connect", err)
 	}
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		_ = conn.Close()
 
-	// pg_advisory_lock waits as long as it takes, and get_lock returns 0
-	// when its wait times out.
-	acquired := int64(1)
-	if d.dialect == Postgres {
-		_, err = conn.ExecContext(ctx, acquire)
-	} else {
-		err = conn.QueryRowContext(ctx, acquire).Scan(&acquired)
+		return nil, d.wrap("begin", err)
 	}
-	if err != nil || acquired != 1 {
+
+	// pg_advisory_xact_lock waits as long as it takes, and get_lock returns
+	// 0 when its wait times out.
+	acquired := int64(1)
+	if err := tx.QueryRowContext(ctx, acquire).Scan(&acquired); err != nil || acquired != 1 {
+		_ = tx.Rollback()
 		_ = conn.Close()
 
 		return nil, cmp.Or(d.wrap(acquire, err), errors.New("db: another migrate held the migration lock for a day"))
 	}
 
 	return func() {
-		if _, err := conn.ExecContext(context.WithoutCancel(ctx), release); err != nil {
+		var err error
+		if release != "" {
+			_, err = tx.ExecContext(context.WithoutCancel(ctx), release)
+		}
+		_ = tx.Rollback()
+		if err != nil {
 			// The lock stays with the connection, so the pool mustn't
 			// keep it.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })

@@ -19,20 +19,17 @@ func from(ctx context.Context, function string) *Cache {
 	return scope.Get[application](ctx, function).Cache()
 }
 
-// Named returns the configured [Cache] store named name, such as "database"
-// when CACHE_STORE is "redis", or a custom store registered by a package:
-//
-//	reports := cache.Named(r, "database")
-//	total, err := reports.Remember[int](r, "reports:total", time.Hour, countOrders)
-//
-// Each named store initializes once on first use, and naming the default store
-// returns the application's default [Cache]. Named panics if ctx does not carry
-// an application scope, if no store with that name exists, or if the store
-// cannot be initialized.
-func Named(ctx context.Context, name string) *Cache {
+// From returns the default [*Cache] configured by CACHE_STORE on the
+// application in ctx. From panics if ctx does not carry an application scope.
+func From(ctx context.Context) *Cache {
+	return from(ctx, "cache.From")
+}
+
+// named resolves the named cache store from the application in ctx.
+func named(ctx context.Context, name string) *Cache {
 	stores := scope.Get[interface {
 		NamedCache(name string) (*Cache, error)
-	}](ctx, "cache.Named")
+	}](ctx, "cache.Use")
 	c, err := stores.NamedCache(name)
 	if err != nil {
 		panic(err.Error())
@@ -41,18 +38,32 @@ func Named(ctx context.Context, name string) *Cache {
 	return c
 }
 
+// Use returns a [*Cache] targeting the configured store named name, such as
+// "database" when CACHE_STORE is "redis", or a custom store registered by a
+// package:
+//
+//	total, err := cache.Use("database").Remember(r, "reports:total", time.Hour, countOrders)
+//
+// Each named store initializes once on first use, and naming the default store
+// reaches the application's default [Cache]. Calling a method on the returned
+// cache panics if its context does not carry an application scope, if no store
+// with that name exists, or if the store cannot be initialized.
+func Use(name string) *Cache {
+	return &Cache{name: name}
+}
+
 // Memo returns a memoized view of the application's default [Cache] for the
 // current request, job attempt, command, or test context, as described by
 // [Cache.Memo]:
 //
-//	settings := cache.Memo(r)
+//	settings := cache.Memo()
 //	theme, ok, err := settings.Get[string](r, "settings:theme")
 //
-// To memoize a different store, call [Cache.Memo] on [Named], such as
-// cache.Named(r, "database").Memo(). Memo panics if ctx does not carry an
-// application scope.
-func Memo(ctx context.Context) *Cache {
-	return from(ctx, "cache.Memo").Memo()
+// To memoize a different store, call [Cache.Memo] on [Use], such as
+// cache.Use("database").Memo(). Reading through the returned cache panics if
+// its context does not carry an application scope.
+func Memo() *Cache {
+	return &Cache{memo: true}
 }
 
 // Get reads key from the application's default cache and decodes it into T, as
@@ -190,7 +201,7 @@ func Flush(ctx context.Context) error {
 // Lock returns a named [AtomicLock] on the application's default cache that
 // expires after ttl once acquired, as described by [Cache.Lock]:
 //
-//	lock := cache.Lock(r, "reports", 10*time.Second)
+//	lock := cache.Lock("reports", 10*time.Second)
 //	ok, err := lock.Acquire(r)
 //	if err != nil {
 //		return web.Fail(err)
@@ -200,16 +211,23 @@ func Flush(ctx context.Context) error {
 //		// ...
 //	}
 //
-// Lock panics if ctx does not carry an application scope or if ttl is not
-// positive.
-func Lock(ctx context.Context, name string, ttl time.Duration) *AtomicLock {
-	return from(ctx, "cache.Lock").Lock(name, ttl)
+// Lock panics if ttl is not positive. Calling methods on the returned lock
+// panics if its context does not carry an application scope.
+func Lock(name string, ttl time.Duration) *AtomicLock {
+	return (&Cache{}).Lock(name, ttl)
 }
 
 // RestoreLock reconstructs a named [AtomicLock] held by owner on the
 // application's default cache so another process can refresh or release it, as
-// described by [Cache.RestoreLock]. RestoreLock panics if ctx does not carry
-// an application scope.
-func RestoreLock(ctx context.Context, name, owner string) *AtomicLock {
-	return from(ctx, "cache.RestoreLock").RestoreLock(name, owner)
+// described by [Cache.RestoreLock]. Calling methods on the returned lock panics
+// if its context does not carry an application scope.
+func RestoreLock(name, owner string) *AtomicLock {
+	return (&Cache{}).RestoreLock(name, owner)
+}
+
+// ForceReleaseLock deletes the named lock on the application's default cache
+// regardless of who holds it. ForceReleaseLock panics if ctx does not carry an
+// application scope.
+func ForceReleaseLock(ctx context.Context, name string) error {
+	return from(ctx, "cache.ForceReleaseLock").ForceReleaseLock(ctx, name)
 }

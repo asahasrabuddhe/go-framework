@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -458,6 +459,107 @@ func TestCursorPaginatePagesTextualTypesAndJSONPaths(t *testing.T) {
 		tierSecond, err := byTier.CursorPaginate[Event](ctx, pagination.Page{Size: 2, Cursor: tierFirst.NextCursor()})
 		if err != nil || len(tierSecond.Items()) != 1 || tierSecond.Items()[0].ID != ids[2] {
 			t.Errorf("second page by JSON path = %v (%v), want [%v]", tierSecond, err, ids[2])
+		}
+	})
+}
+
+func TestCursorPaginateWalksMixedDirectionsForwardAndBack(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		create(t, conn, "dbtest_cursor_orders", func(table *db.Blueprint) {
+			table.ID()
+			table.Integer("total")
+		})
+		for _, total := range []int{30, 10, 20, 10, 30, 20, 10} {
+			insert(t, conn, "dbtest_cursor_orders", db.Values{"total": total})
+		}
+
+		orders := db.Table("dbtest_cursor_orders").Select("id").OrderBy("total").OrderByDesc("id")
+		want, err := orders.Pluck[int64](ctx, "id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := func(cursor pagination.Cursor) *pagination.CursorPaginator[int64] {
+			t.Helper()
+			page, err := orders.CursorPaginate[int64](ctx, pagination.Page{Size: 2, Cursor: cursor})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return page
+		}
+
+		var forward []int64
+		page := read(pagination.Cursor{})
+		for {
+			forward = append(forward, page.Items()...)
+			if !page.HasMorePages() {
+				break
+			}
+			page = read(page.NextCursor())
+		}
+		if diff := cmp.Diff(want, forward); diff != "" {
+			t.Fatalf("pages forward differ from the whole order (-want +got):\n%s", diff)
+		}
+
+		back := page.Items()
+		for !page.OnFirstPage() {
+			page = read(page.PreviousCursor())
+			back = append(slices.Clone(page.Items()), back...)
+		}
+		if diff := cmp.Diff(want, back); diff != "" {
+			t.Errorf("pages back differ from the whole order (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestCursorPaginateReadsOnlyThePageDeepInTheOrderOnPostgres(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		if conn.Dialect() != db.Postgres {
+			t.Skip("reads PostgreSQL's statistics for the transaction")
+		}
+		ctx := conn.Context(t.Context())
+		create(t, conn, "dbtest_cursor_orders", func(table *db.Blueprint) {
+			table.ID()
+			table.Timestamp("placed_at")
+			table.String("note")
+			table.Index("placed_at", "id")
+		})
+		if _, err := conn.Exec(ctx, "insert into dbtest_cursor_orders (placed_at, note) select cast(? as timestamp) + n * interval '1 minute', 'note' from generate_series(1, 10000) as n", published); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "analyze dbtest_cursor_orders"); err != nil {
+			t.Fatal(err)
+		}
+
+		type Order struct {
+			ID       int64
+			PlacedAt time.Time
+			Note     string
+		}
+		// The cursor stands halfway down the newest-first order, past 5,000 rows.
+		cursor := pagination.Cursor{Values: map[string]any{"placed_at": published.Add(5000 * time.Minute), "id": int64(5000)}}
+		err := db.Transaction(ctx, func(ctx context.Context) error {
+			page, err := db.Table("dbtest_cursor_orders").Latest("placed_at").OrderByDesc("id").CursorPaginate[Order](ctx, pagination.Page{Size: 10, Cursor: cursor})
+			if err != nil {
+				return err
+			}
+			if items := page.Items(); len(items) != 10 || items[0].ID != 4999 || items[9].ID != 4990 {
+				t.Errorf("the page holds %+v, want orders 4999 to 4990", items)
+			}
+
+			read, err := db.Select[int64](ctx, "select seq_tup_read + idx_tup_fetch from pg_stat_xact_user_tables where relname = ?", "dbtest_cursor_orders")
+			if err != nil {
+				return err
+			}
+			// The page's 10 rows, the row that shows another page follows, and
+			// the cursor's own row, where the scan starts.
+			if len(read) != 1 || read[0] > 12 {
+				t.Errorf("reading a page of 10 read %v rows, want 12 rather than the 5,000 before the cursor", read)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
 	})
 }

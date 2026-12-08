@@ -7,10 +7,6 @@ import (
 	"go.laravel.com/web"
 )
 
-// passwordFields are never trimmed, since a password may begin or end with
-// a space.
-var passwordFields = []string{"password", "password_confirmation", "current_password"}
-
 // TrimStrings trims leading and trailing whitespace from every string value in
 // the request input. Password fields (password, password_confirmation, and
 // current_password) at any nesting depth are never trimmed.
@@ -22,25 +18,9 @@ type TrimStrings struct {
 
 // Handle registers the string-trimming input transform on r and calls next.
 func (m TrimStrings) Handle(r *web.Request, next web.Next) *web.Response {
-	r.Transform(func(key string, value any) any {
-		text, ok := value.(string)
-		if !ok || isPasswordField(key) || slices.Contains(m.Except, key) {
-			return value
-		}
-
-		return strings.TrimSpace(text)
-	})
+	r.Transform(except(m.Except, trim))
 
 	return next(r)
-}
-
-func isPasswordField(key string) bool {
-	leaf := key
-	if i := strings.LastIndexByte(key, '.'); i >= 0 {
-		leaf = key[i+1:]
-	}
-
-	return slices.Contains(passwordFields, leaf)
 }
 
 // ConvertEmptyStrings converts empty string values in the request input to
@@ -53,13 +33,52 @@ type ConvertEmptyStrings struct {
 
 // Handle registers the empty-string input transform on r and calls next.
 func (m ConvertEmptyStrings) Handle(r *web.Request, next web.Next) *web.Response {
-	r.Transform(func(key string, value any) any {
-		if value != "" || slices.Contains(m.Except, key) {
+	r.Transform(except(m.Except, emptyToNil))
+
+	return next(r)
+}
+
+func trim(key string, value any) any {
+	text, ok := value.(string)
+	if !ok || isPasswordField(key) {
+		return value
+	}
+	if trimmed := strings.TrimSpace(text); trimmed != text {
+		return trimmed
+	}
+
+	return value
+}
+
+func emptyToNil(_ string, value any) any {
+	if value == "" {
+		return nil
+	}
+
+	return value
+}
+
+// except returns transform, leaving the fields in keys unchanged. Without
+// keys, it is transform itself, so the request needs no closure.
+func except(keys []string, transform func(key string, value any) any) func(key string, value any) any {
+	if len(keys) == 0 {
+		return transform
+	}
+
+	return func(key string, value any) any {
+		if slices.Contains(keys, key) {
 			return value
 		}
 
-		return nil
-	})
+		return transform(key, value)
+	}
+}
 
-	return next(r)
+func isPasswordField(key string) bool {
+	leaf := key
+	if i := strings.LastIndexByte(key, '.'); i >= 0 {
+		leaf = key[i+1:]
+	}
+
+	return leaf == "password" || leaf == "password_confirmation" || leaf == "current_password"
 }

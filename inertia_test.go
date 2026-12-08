@@ -2,6 +2,7 @@ package laravel_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -60,6 +61,72 @@ func inertiaApp(t *testing.T, o inertiaOptions) *webtest.Client {
 func visit(client *webtest.Client) *webtest.Client {
 	return client.WithHeader("X-Inertia", "true").WithHeader("X-Inertia-Version", "v1").WithHeader("X-Requested-With", "XMLHttpRequest").
 		WithHeader("Accept", "text/html, application/xhtml+xml")
+}
+
+func TestInertiaDevToolsRecordsOnlyLocalOptIn(t *testing.T) {
+	const discovery = "X-Inertia-Devtools-Id"
+	for _, tc := range []struct {
+		name    string
+		env     config.Environment
+		enabled bool
+	}{
+		{"opted in", config.Local, true},
+		{"disabled", config.Local, false},
+		{"production", config.Production, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := laraveltest.Config()
+			cfg.App.Env, cfg.Inertia.DevTools = tc.env, tc.enabled
+			app, err := laravel.New(laravel.Options{
+				Config: cfg, Views: testviews.Files, ViewFuncs: testviews.Funcs,
+				Middleware: func(m *laravel.Middleware, _ *config.Config) { m.Web.Append(inertia.Middleware{}) },
+				Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/settings", func(*web.Request) *web.Response {
+						return inertia.Render("Settings", inertia.Props{"profile": map[string]string{"name": "Avery", "api_token": "private-value"}})
+					})
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = app.Close() })
+			request := func(path, remote string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil)
+				r.RemoteAddr = remote
+				r.Header.Set("Authorization", "Bearer private-value")
+				w := httptest.NewRecorder()
+				app.ServeHTTP(w, r)
+				return w
+			}
+			initial := request("/settings", "127.0.0.1:10000")
+			id := initial.Header().Get(discovery)
+			if !tc.enabled || tc.env != config.Local {
+				if id != "" || strings.Contains(initial.Body.String(), "data-inertia-devtools-id") {
+					t.Fatal("DevTools discovery was enabled")
+				}
+				return
+			}
+			if id == "" || !strings.Contains(initial.Body.String(), `data-inertia-devtools-id type="application/json">"`+id+`"`) {
+				t.Fatal("the page did not publish a matching discovery tag and header")
+			}
+			path := "/_inertia/devtools/entries/" + id
+			entry := request(path, "127.0.0.1:10000")
+			var body struct {
+				Props struct {
+					Profile map[string]string `json:"profile"`
+				} `json:"propValues"`
+			}
+			if err := json.Unmarshal(entry.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Code != http.StatusOK || entry.Header().Get(discovery) != "" || body.Props.Profile["name"] != "Avery" || body.Props.Profile["api_token"] != "[REDACTED]" || strings.Contains(entry.Body.String(), "private-value") {
+				t.Fatalf("unexpected DevTools entry: %d %s", entry.Code, entry.Body.String())
+			}
+			if remote := request(path, "192.0.2.4:10000"); remote.Code != http.StatusNotFound {
+				t.Fatalf("remote DevTools request returned %d, want 404", remote.Code)
+			}
+		})
+	}
 }
 
 func TestAFullVisitRendersThePageIntoTheRootView(t *testing.T) {
@@ -657,6 +724,34 @@ func TestHistoryEncryptionAndClearing(t *testing.T) {
 	visit(everywhere).Get("/public").AssertOK().AssertDontSee("encryptHistory")
 }
 
+func TestHistoryFlagsWaitForThePageThroughRedirects(t *testing.T) {
+	client := inertiaApp(t, inertiaOptions{routes: func(route *routing.Router, _ *config.Config) {
+		route.Post("/logout", func(r *web.Request) *web.Response {
+			inertia.ClearHistory(r)
+			return web.Redirect("/")
+		})
+		route.Post("/comments", func(r *web.Request) *web.Response {
+			inertia.PreserveFragment(r)
+			return web.Redirect("/")
+		})
+		// The home page sends a guest on to the login page, as
+		// auth.Authenticate does.
+		route.Get("/", func(*web.Request) *web.Response { return web.Redirect("/login") })
+		route.Inertia("/login", "Login")
+	}})
+	client = client.WithoutRedirects()
+
+	client.Post("/logout", nil).AssertRedirect("/")
+	visit(client).Get("/").AssertRedirect("/login")
+	visit(client).Get("/login").AssertJSONPath("clearHistory", true)
+	visit(client).Get("/login").AssertOK().AssertDontSee("clearHistory")
+
+	client.Post("/comments", nil).AssertRedirect("/")
+	visit(client).Get("/").AssertRedirect("/login")
+	visit(client).Get("/login").AssertJSONPath("preserveFragment", true)
+	visit(client).Get("/login").AssertOK().AssertDontSee("preserveFragment")
+}
+
 func TestServerSideRenderingFillsTheRootView(t *testing.T) {
 	var received string
 	ssr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -990,37 +1085,24 @@ type showPostPage struct {
 
 func (showPostPage) Component() string { return "Posts/Show" }
 
-func TestInertiaOptionalPropsAndRenderPage(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{
-		Views:     testviews.Files,
-		ViewFuncs: testviews.Funcs,
-		Middleware: func(m *laravel.Middleware, _ *config.Config) {
-			m.Web.Append(inertia.Middleware{})
-		},
-		Routes: laravel.Routes{
-			Web: func(route *routing.Router, _ *config.Config) {
-				route.Get("/dashboard", func(*web.Request) *web.Response {
-					return inertia.Render("Dashboard")
-				})
-				route.Get("/merged", func(*web.Request) *web.Response {
-					return inertia.Render("Dashboard", inertia.Props{"a": 1}, inertia.Props{"b": 2})
-				})
-				route.Get("/posts/1", func(*web.Request) *web.Response {
-					return inertia.RenderPage(&showPostPage{
-						PostAuthor: PostAuthor{Author: "Taylor"},
-						postStats:  postStats{Views: 3},
-						Title:      "Hello",
-						Comments:   inertia.Optional(func(context.Context) (any, error) { return []string{"nice"}, nil }),
-						Ignored:    "secret",
-					})
-				})
-			},
-		},
-	})
+func TestRenderMergesPropsAndRenderPageReadsAStruct(t *testing.T) {
+	client := inertiaApp(t, inertiaOptions{routes: func(route *routing.Router, _ *config.Config) {
+		route.Get("/dashboard", func(*web.Request) *web.Response {
+			return inertia.Render("Dashboard", inertia.Props{"a": 1}, inertia.Props{"b": 2})
+		})
+		route.Get("/posts/1", func(*web.Request) *web.Response {
+			return inertia.RenderPage(&showPostPage{
+				PostAuthor: PostAuthor{Author: "Taylor"},
+				postStats:  postStats{Views: 3},
+				Title:      "Hello",
+				Comments:   inertia.Optional(func(context.Context) (any, error) { return []string{"nice"}, nil }),
+				Ignored:    "secret",
+			})
+		})
+	}})
 
-	v := client.WithHeader("X-Inertia", "true")
-	v.Get("/dashboard").AssertOK().AssertJSONPath("component", "Dashboard")
-	v.Get("/merged").AssertOK().
+	v := visit(client)
+	v.Get("/dashboard").AssertOK().
 		AssertProp("a", 1).
 		AssertProp("b", 2)
 

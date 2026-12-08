@@ -40,7 +40,7 @@ func FindMany[T any](ctx context.Context, keys any) ([]T, error) {
 //
 // Every column is written, including zero values, except a zero ID and zero
 // fields tagged db:",default", which let the database apply column defaults.
-// PostgreSQL and SQLite return the stored row via RETURNING *; MySQL and
+// PostgreSQL and SQLite return the stored row via RETURNING; MySQL and
 // MariaDB read it back by ID in a second query.
 //
 // If *T implements [CreatingHook], Creating runs inside a transaction with the
@@ -171,13 +171,14 @@ func creator[T, R any](m *T, relation, operation string) (func(context.Context, 
 
 	if r.kind.joined() {
 		j := r.joinFor(s, related, s.keyOf(v))
+		modelSchema := schemaOf[R]()
 		return func(ctx context.Context, m *R) error {
 			return db.Transaction(ctx, func(ctx context.Context) error {
 				if err := Create(ctx, m); err != nil {
 					return err
 				}
 
-				return j.insert(ctx, []any{schemaFor(related.model).keyOf(reflect.ValueOf(m).Elem())}, nil)
+				return j.insert(ctx, []any{modelSchema.keyOf(reflect.ValueOf(m).Elem())}, nil)
 			})
 		}, nil
 	}
@@ -244,13 +245,12 @@ func writeSchema[T any](operation string) *schema {
 	return s
 }
 
-// create sets the timestamps of the model that v holds and inserts it.
 func (s *schema) create(ctx context.Context, v reflect.Value) error {
 	at := stampTime(ctx)
 	stamp(v, s.createdAt, at, true)
 	stamp(v, s.updatedAt, at, true)
 
-	values := db.Values{}
+	values := make(db.Values, len(s.fields))
 	for _, f := range s.fields {
 		value := f.Value(v)
 		if value.IsZero() && (f.fallback || f.Column == s.key.Column) {
@@ -374,8 +374,6 @@ func Decrement[T any](ctx context.Context, m *T, column string, by int64) error 
 	return Update(ctx, m, db.Values{column: adding(ctx, column, -by)})
 }
 
-// adding returns the expression that adds by to column on ctx's
-// connection.
 func adding(ctx context.Context, column string, by int64) db.Expr {
 	return db.Raw(quote(db.From(ctx), column)+" + ?", by)
 }
@@ -434,11 +432,11 @@ func Delete[T any](ctx context.Context, m *T) error {
 	s := writeSchema[T]("Delete")
 	remove := func(ctx context.Context) error {
 		deleted, err := db.Table(s.table).Where(s.key.Column, "=", s.keyOf(reflect.ValueOf(m).Elem())).Delete(ctx)
-		if err == nil && deleted == 0 {
-			return &db.NotFoundError{Table: s.table}
-		}
 		if err != nil {
 			return err
+		}
+		if deleted == 0 {
+			return &db.NotFoundError{Table: s.table}
 		}
 
 		return dispatcher(ctx).Dispatch(ctx, Deleted[T]{Model: *m})
@@ -604,8 +602,8 @@ func Keys[T any](models []T) []any {
 // the unique constraint violation and returns the existing row with created
 // set to false.
 func FirstOrCreate[T any](ctx context.Context, attributes, values db.Values) (m T, created bool, err error) {
-	s := schemaOf[T]()
 	query := Query[T]()
+	s := query.schema
 	for _, column := range slices.Sorted(maps.Keys(attributes)) {
 		query = query.Where(column, "=", attributes[column])
 	}
@@ -614,6 +612,8 @@ func FirstOrCreate[T any](ctx context.Context, attributes, values db.Values) (m 
 		s.field(column)
 	}
 
+	conn := db.From(ctx)
+	query = query.On(conn.Writer())
 	m, err = query.First(ctx)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return m, false, err
@@ -647,7 +647,7 @@ func FirstOrCreate[T any](ctx context.Context, attributes, values db.Values) (m 
 
 		return dispatcher(ctx).Dispatch(ctx, Created[T]{Model: m})
 	}
-	if _, hooked := any(&m).(CreatingHook); hooked || db.From(ctx).InTransaction() {
+	if _, hooked := any(&m).(CreatingHook); hooked || conn.InTransaction() {
 		err = db.Transaction(ctx, insert)
 	} else {
 		err = insert(ctx)
@@ -809,7 +809,7 @@ func (s *schema) insert(ctx context.Context, v reflect.Value, values db.Values) 
 		return s.insertDefaults(ctx, conn, v)
 	}
 	if returns(conn) {
-		return db.Table(s.table).InsertReturningInto(ctx, v.Addr().Interface(), values)
+		return s.returningQuery.InsertReturningInto(ctx, v.Addr().Interface(), values)
 	}
 
 	key, ok := values[s.key.Column]
@@ -821,14 +821,14 @@ func (s *schema) insert(ctx context.Context, v reflect.Value, values db.Values) 
 		return err
 	}
 
-	return db.Table(s.table).Where(s.key.Column, "=", key).FirstInto(ctx, v.Addr().Interface())
+	return s.readBack(ctx, conn, v, key)
 }
 
 // insertDefaults inserts a row whose columns all take their database defaults
 // and scans it into v.
 func (s *schema) insertDefaults(ctx context.Context, conn *db.DB, v reflect.Value) error {
 	if returns(conn) {
-		return conn.SelectOneInto(ctx, v.Addr().Interface(), "insert into "+quote(conn, s.table)+" default values returning *")
+		return conn.SelectOneInto(ctx, v.Addr().Interface(), "insert into "+quote(conn, s.table)+" default values returning "+s.quotedColumns(conn))
 	}
 	result, err := conn.Exec(ctx, "insert into "+quote(conn, s.table)+" () values ()")
 	if err != nil {
@@ -839,22 +839,30 @@ func (s *schema) insertDefaults(ctx context.Context, conn *db.DB, v reflect.Valu
 		return err
 	}
 
-	return db.Table(s.table).Where(s.key.Column, "=", key).FirstInto(ctx, v.Addr().Interface())
+	return s.readBack(ctx, conn, v, key)
+}
+
+// readBack scans the stored row whose ID is key into v, reading from the
+// writer so the row is there on a replica-backed connection.
+func (s *schema) readBack(ctx context.Context, conn *db.DB, v reflect.Value, key any) error {
+	return s.baseQuery.On(conn.Writer()).Where(s.key.Column, "=", key).FirstInto(ctx, v.Addr().Interface())
 }
 
 // update sets values on the model's row and scans the returned columns of
-// the stored row into v. Nil returned means every column.
+// the stored row into v. Nil returned means every column of the model.
 func (s *schema) update(ctx context.Context, v reflect.Value, values db.Values, returned []string) error {
 	values, err := s.encrypting(values)
 	if err != nil {
 		return err
 	}
 
-	query := db.Table(s.table).Where(s.key.Column, "=", s.keyOf(v))
-	if returned != nil {
-		query = query.Select(returned...)
+	conn := db.From(ctx)
+	query := db.Table(s.table).On(conn.Writer()).Where(s.key.Column, "=", s.keyOf(v))
+	if returned == nil {
+		returned = s.columnNames
 	}
-	if returns(db.From(ctx)) {
+	query = query.Select(returned...)
+	if returns(conn) {
 		return query.UpdateReturningInto(ctx, v.Addr().Interface(), values)
 	}
 	if _, err := query.Update(ctx, values); err != nil {
@@ -862,6 +870,15 @@ func (s *schema) update(ctx context.Context, v reflect.Value, values db.Values, 
 	}
 
 	return query.FirstInto(ctx, v.Addr().Interface())
+}
+
+func (s *schema) quotedColumns(conn *db.DB) string {
+	quoted := make([]string, len(s.columnNames))
+	for i, column := range s.columnNames {
+		quoted[i] = quote(conn, column)
+	}
+
+	return strings.Join(quoted, ", ")
 }
 
 // returns reports whether the database returns the rows a write changes.

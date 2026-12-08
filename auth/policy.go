@@ -17,7 +17,7 @@ import (
 // for the check:
 //
 //	func UpdatePost(post *models.Post) auth.Ability[models.User] {
-//		return func(user *models.User) error {
+//		return func(_ context.Context, user *models.User) error {
 //			if user.ID != post.UserID {
 //				return auth.Deny("You do not own this post.")
 //			}
@@ -25,7 +25,7 @@ import (
 //			return nil
 //		}
 //	}
-type Ability[U any] func(user *U) error
+type Ability[U any] func(ctx context.Context, user *U) error
 
 // Allowed reports whether the authenticated user in ctx satisfies a, as [Can]
 // does. Template helpers such as can and cannot call Allowed.
@@ -37,11 +37,11 @@ func (a Ability[U]) Allowed(ctx context.Context) (bool, error) {
 // pointer:
 //
 //	func ViewPost(post *models.Post) auth.GuestAbility[models.User] {
-//		return func(user *models.User) error {
+//		return func(_ context.Context, user *models.User) error {
 //			return auth.Allow(post.Published || user != nil && user.ID == post.UserID)
 //		}
 //	}
-type GuestAbility[U any] func(user *U) error
+type GuestAbility[U any] func(ctx context.Context, user *U) error
 
 // Allowed reports whether the authenticated user or guest in ctx satisfies a,
 // as [Can] does. Template helpers such as can and cannot call Allowed.
@@ -72,7 +72,6 @@ func (d *Denial) StatusCode() int {
 	return d.Status
 }
 
-// unauthorized is the message of a denial without one of its own.
 const unauthorized = "This action is unauthorized."
 
 // Allow returns nil when allowed is true, or a 403 [*Denial] with the message
@@ -82,7 +81,7 @@ func Allow(allowed bool) error {
 		return nil
 	}
 
-	return &Denial{Status: http.StatusForbidden, Message: unauthorized}
+	return Deny(unauthorized)
 }
 
 // Deny returns a 403 [*Denial] with a custom message explaining why the action
@@ -111,7 +110,7 @@ func DenyWithStatus(status int) error {
 // error only when ability itself returns a non-denial failure, such as a
 // database error. Like [User], Can reads from ctx and panics if ctx has no
 // authentication guard for type U.
-func Can[U any, A ~func(user *U) error](ctx context.Context, ability A) (bool, error) {
+func Can[U any, A ~func(ctx context.Context, user *U) error](ctx context.Context, ability A) (bool, error) {
 	return allowed(Authorize(ctx, ability))
 }
 
@@ -124,31 +123,29 @@ func Can[U any, A ~func(user *U) error](ctx context.Context, ability A) (bool, e
 //
 // Like [User], Authorize reads from ctx and panics if ctx has no
 // authentication guard for type U.
-func Authorize[U any, A ~func(user *U) error](ctx context.Context, ability A) error {
-	return AuthorizeFor(User[U](ctx), ability)
+func Authorize[U any, A ~func(ctx context.Context, user *U) error](ctx context.Context, ability A) error {
+	return AuthorizeFor(ctx, User[U](ctx), ability)
 }
 
 // Allows reports whether user satisfies ability without reading a user from
 // context. Use it to check permissions for another user or for a non-user
 // subject such as a team. A nil user represents a guest.
-func Allows[U any, A ~func(user *U) error](user *U, ability A) (bool, error) {
-	return allowed(AuthorizeFor(user, ability))
+func Allows[U any, A ~func(ctx context.Context, user *U) error](ctx context.Context, user *U, ability A) (bool, error) {
+	return allowed(AuthorizeFor(ctx, user, ability))
 }
 
 // AuthorizeFor checks ability for user without reading a user from context,
 // returning nil if allowed or the denial or error otherwise. Use it for a user
 // other than the current request's user, or for another subject type such as a
 // team. A nil user represents a guest.
-func AuthorizeFor[U any, A ~func(user *U) error](user *U, ability A) error {
+func AuthorizeFor[U any, A ~func(ctx context.Context, user *U) error](ctx context.Context, user *U, ability A) error {
 	if _, guests := any(ability).(GuestAbility[U]); user == nil && !guests {
 		return Allow(false)
 	}
 
-	return ability(user)
+	return ability(ctx, user)
 }
 
-// allowed splits an ability's error into whether it allowed the action and
-// a failure.
 func allowed(err error) (bool, error) {
 	var denial *Denial
 	if errors.As(err, &denial) {

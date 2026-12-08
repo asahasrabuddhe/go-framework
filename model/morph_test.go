@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -348,7 +349,34 @@ func TestHasFiltersThroughPolymorphicRelationships(t *testing.T) {
 		if got := bodies(onVideos); !slices.Equal(got, []string{"Nice"}) {
 			t.Errorf("WhereHas of videos kept %v, want Nice", got)
 		}
+		notOnIntro := remarks.WhereDoesntHave("commentable", func(q *model.Builder[Episode]) *model.Builder[Episode] {
+			return q.Where("title", "=", "Intro")
+		})
+		if got := bodies(notOnIntro); !slices.Equal(got, []string{"Nice", "Orphan"}) {
+			t.Errorf("WhereDoesntHave of episodes titled Intro kept %v, want Nice and Orphan", got)
+		}
+		orderedDistinct := func(q *model.Builder[Episode]) *model.Builder[Episode] {
+			return q.Where("title", "=", "Intro").Distinct().OrderBy("title")
+		}
+		if got := bodies(remarks.WhereHas("commentable", orderedDistinct)); !slices.Equal(got, []string{"First", "Second"}) {
+			t.Errorf("WhereHas with OrderBy+Distinct kept %v, want First and Second", got)
+		}
+		if got := bodies(remarks.WhereDoesntHave("commentable", orderedDistinct)); !slices.Equal(got, []string{"Nice", "Orphan"}) {
+			t.Errorf("WhereDoesntHave with OrderBy+Distinct kept %v, want Nice and Orphan", got)
+		}
+		niceOrOrphan := remarks.Where("body", "=", "Nice").OrDoesntHave("commentable")
+		if got := bodies(niceOrOrphan); !slices.Equal(got, []string{"Nice", "Orphan"}) {
+			t.Errorf("OrDoesntHave kept %v, want Nice and Orphan", got)
+		}
+		orphanOrHas := remarks.Where("body", "=", "Orphan").OrHas("commentable")
+		if got := bodies(orphanOrHas); !slices.Equal(got, []string{"First", "Nice", "Orphan", "Second"}) {
+			t.Errorf("OrHas kept %v, want First, Nice, Orphan, and Second", got)
+		}
 
+		attached, err := model.Query[Cover]().Has("imageable").Pluck[string](ctx, "url")
+		if err != nil || !slices.Equal(attached, []string{"intro.png"}) {
+			t.Errorf("Has on nullable columns kept %v (%v), want intro.png", attached, err)
+		}
 		loose, err := model.Query[Cover]().DoesntHave("imageable").Pluck[string](ctx, "url")
 		if err != nil || !slices.Equal(loose, []string{"loose.png"}) {
 			t.Errorf("DoesntHave on null columns kept %v (%v), want loose.png", loose, err)
@@ -588,4 +616,149 @@ func TestPolymorphicMistakesPanicWithTheFix(t *testing.T) {
 			c.use()
 		})
 	}
+}
+
+func TestMorphDoesntHavePlansAntiJoinOnPostgres(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		if conn.Dialect() != db.Postgres {
+			t.Skip("checks PostgreSQL query plans")
+		}
+		conn, _ = morphed(t, conn)
+		ctx := conn.Context(t.Context())
+
+		if _, err := conn.Exec(ctx, "insert into morphtest_episodes (title) select 'Ep ' || g from generate_series(1, 5000) g"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "insert into morphtest_videos (name) select 'Vid ' || g from generate_series(1, 5000) g"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "insert into morphtest_remarks (commentable_type, commentable_id, body) select case when g % 2 = 0 then 'episode' else 'clip' end, g, 'Body ' || g from generate_series(1, 2000) g"); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{"morphtest_episodes", "morphtest_videos", "morphtest_remarks"} {
+			if _, err := conn.Exec(ctx, "analyze "+table); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		err := db.Transaction(ctx, func(ctx context.Context) error {
+			if _, err := db.Exec(ctx, "set local work_mem = '64kB'"); err != nil {
+				return err
+			}
+			sql, args, err := model.Query[Remark]().DoesntHave("commentable").ToSQL(ctx)
+			if err != nil {
+				return err
+			}
+			lines, err := db.Select[string](ctx, "explain "+sql, args...)
+			if err != nil {
+				return err
+			}
+			plan := strings.Join(lines, "\n")
+			if !strings.Contains(plan, "Anti Join") || strings.Contains(plan, "SubPlan") {
+				t.Errorf("morph_to DoesntHave plan did not use Anti Join without SubPlan:\n%s", plan)
+			}
+
+			// An ordered callback on morph_to WhereDoesntHave still drops ORDER BY
+			// so PostgreSQL can pull up the derived table into an Anti Join.
+			orderedDoesntSQL, orderedDoesntArgs, err := model.Query[Remark]().WhereDoesntHave("commentable", func(q *model.Builder[Episode]) *model.Builder[Episode] {
+				return q.Where("title", "=", "Ep 10").Latest("id")
+			}).ToSQL(ctx)
+			if err != nil {
+				return err
+			}
+			orderedDoesntLines, err := db.Select[string](ctx, "explain "+orderedDoesntSQL, orderedDoesntArgs...)
+			if err != nil {
+				return err
+			}
+			orderedDoesntPlan := strings.Join(orderedDoesntLines, "\n")
+			if !strings.Contains(orderedDoesntPlan, "Anti Join") || strings.Contains(orderedDoesntPlan, "SubPlan") {
+				t.Errorf("ordered morph_to WhereDoesntHave plan did not use Anti Join without SubPlan:\n%s", orderedDoesntPlan)
+			}
+
+			// Multi-type morph_to Has uses correlated EXISTS with index probes instead
+			// of unhashed SubPlan + Materialize scans over every morph table.
+			hasPage, err := model.Query[Remark]().Has("commentable").OrderBy("id").Limit(15).Get(ctx)
+			if err != nil {
+				return err
+			}
+			if len(hasPage) != 15 {
+				t.Errorf("morph_to Has Limit 15 returned %d rows, want 15", len(hasPage))
+			}
+			read, err := db.Select[int64](ctx, "select coalesce(sum(seq_tup_read + idx_tup_fetch), 0) from pg_stat_xact_user_tables where relname in (?, ?)", "morphtest_episodes", "morphtest_videos")
+			if err != nil {
+				return err
+			}
+			if len(read) != 1 || read[0] >= 200 {
+				t.Errorf("morph_to Has Limit 15 read %v parent rows, want < 200 rather than scanning all 10,000+", read)
+			}
+
+			hasSQL, hasArgs, err := model.Query[Remark]().Has("commentable").OrderBy("id").Limit(15).ToSQL(ctx)
+			if err != nil {
+				return err
+			}
+			hasLines, err := db.Select[string](ctx, "explain "+hasSQL, hasArgs...)
+			if err != nil {
+				return err
+			}
+			hasPlan := strings.Join(hasLines, "\n")
+			if strings.Contains(hasPlan, "Materialize") || strings.Contains(hasPlan, "Seq Scan on morphtest_episodes") || strings.Contains(hasPlan, "Seq Scan on morphtest_videos") {
+				t.Errorf("morph_to Has plan materialized or scanned parent tables:\n%s", hasPlan)
+			}
+
+			// Single-type morph_to WhereHas pulls up into a relational join without SubPlan.
+			whereHasSQL, whereHasArgs, err := model.Query[Remark]().WhereHas("commentable", func(q *model.Builder[Episode]) *model.Builder[Episode] {
+				return q.Where("title", "=", "Ep 10")
+			}).ToSQL(ctx)
+			if err != nil {
+				return err
+			}
+			whereHasLines, err := db.Select[string](ctx, "explain "+whereHasSQL, whereHasArgs...)
+			if err != nil {
+				return err
+			}
+			whereHasPlan := strings.Join(whereHasLines, "\n")
+			if strings.Contains(whereHasPlan, "SubPlan") || strings.Contains(whereHasPlan, "Materialize") {
+				t.Errorf("morph_to WhereHas plan unexpectedly used SubPlan or Materialize:\n%s", whereHasPlan)
+			}
+
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestMorphsKeepWorkingAfterAColumnIsAdded(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		conn, b := morphed(t, conn)
+		ctx := conn.Context(t.Context())
+
+		runChecks := func(phase string) {
+			t.Helper()
+
+			found, err := model.FindMorph[Commentable](ctx, "episode", b.intro.ID)
+			if err != nil {
+				t.Fatalf("%s FindMorph(episode): %v", phase, err)
+			}
+			if ep, ok := found.(*Episode); !ok || ep.Title != "Intro" {
+				t.Fatalf("%s FindMorph(episode) = %#v, want Intro", phase, found)
+			}
+
+			remarks, err := model.Query[Remark]().With("commentable").OrderBy("id").Get(ctx)
+			if err != nil || len(remarks) != 4 || remarks[0].Commentable == nil {
+				t.Fatalf("%s With(commentable) = (%d remarks, %v)", phase, len(remarks), err)
+			}
+		}
+
+		runChecks("before")
+
+		for _, table := range []string{"morphtest_episodes", "morphtest_videos", "morphtest_remarks"} {
+			if _, err := conn.Exec(ctx, "alter table "+table+" add column extra_note varchar(255) null"); err != nil {
+				t.Fatalf("alter table %s: %v", table, err)
+			}
+		}
+
+		runChecks("after")
+	})
 }

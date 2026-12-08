@@ -45,17 +45,20 @@ type place struct {
 // the type has the path at all. A * segment stands for any index or key. A path
 // the type doesn't have leads to a nil type.
 func walk(t reflect.Type, path string) (place, bool) {
-	return walkSegments(t, strings.Split(path, "."))
+	return walkSegments(t, strings.Split(path, "."), false)
 }
 
 // walkSegments follows exact path segments through a type, so a map key
-// containing dots stays a single segment.
-func walkSegments(t reflect.Type, segments []string) (place, bool) {
+// containing dots stays a single segment. When needKey is false, place.key is
+// omitted to avoid slice allocations on paths that do not sort errors.
+func walkSegments(t reflect.Type, segments []string, needKey bool) (place, bool) {
 	var p place
 	depth := 0
 	for _, segment := range segments {
 		if t == nil {
-			p.key = append(p.key, part{text: segment, isText: true})
+			if needKey {
+				p.key = append(p.key, part{text: segment, isText: true})
+			}
 			continue
 		}
 		t = unwrap(t)
@@ -63,15 +66,17 @@ func walkSegments(t reflect.Type, segments []string) (place, bool) {
 
 		switch t.Kind() {
 		case reflect.Struct:
-			if !isPlainStruct(t) {
+			if !structMetaFor(t).isPlain {
 				return p, false
 			}
 			field, ok := fieldNamed(t, segment)
 			if !ok {
 				return p, false
 			}
-			for _, index := range field.Index {
-				p.key = append(p.key, part{number: index})
+			if needKey {
+				for _, index := range field.Index {
+					p.key = append(p.key, part{number: index})
+				}
 			}
 			p.transform = field.Tag.Get("transform")
 			t = field.Type
@@ -83,18 +88,24 @@ func walkSegments(t reflect.Type, segments []string) (place, bool) {
 			if segment != "*" && (err != nil || index < 0) {
 				return p, false
 			}
-			p.key = append(p.key, part{number: index})
+			if needKey {
+				p.key = append(p.key, part{number: index})
+			}
 			p.stars = append(p.stars, segment)
 			t = t.Elem()
 		case reflect.Map:
 			if t.Key().Kind() != reflect.String {
 				return p, false
 			}
-			p.key = append(p.key, part{text: segment, isText: true})
+			if needKey {
+				p.key = append(p.key, part{text: segment, isText: true})
+			}
 			p.stars = append(p.stars, segment)
 			t = t.Elem()
 		case reflect.Interface:
-			p.key = append(p.key, part{text: segment, isText: true})
+			if needKey {
+				p.key = append(p.key, part{text: segment, isText: true})
+			}
 			t = nil
 		default:
 			return p, false
@@ -126,10 +137,8 @@ func unwrap(t reflect.Type) reflect.Type {
 // fieldNamed finds the struct field that input names, as Bind matches it.
 // The field's Index leads to it from t.
 func fieldNamed(t reflect.Type, name string) (reflect.StructField, bool) {
-	for _, field := range dot.Fields(t) {
-		if field.Name == name {
-			return field.StructField, true
-		}
+	if field, ok := dot.FieldByName(t, name); ok {
+		return field.StructField, true
 	}
 
 	return reflect.StructField{}, false
@@ -182,6 +191,10 @@ type match struct {
 // with leftOut set so non-implicit rules evaluate against them without
 // triggering implicit presence rules on omitted containers.
 func (r *run) expand(base []string, pattern string) []match {
+	if !strings.Contains(pattern, "*") {
+		return []match{r.expandConcrete(base, pattern)}
+	}
+
 	var patSegs []string
 	if pattern != "" {
 		patSegs = strings.Split(pattern, ".")
@@ -269,13 +282,7 @@ func (r *run) expand(base []string, pattern string) []match {
 		}
 		for i, key := range keys {
 			nextData, dataOK := childOf(dataNode, key)
-			var nextTarget reflect.Value
-			if curTarget.IsValid() && (curTarget.Kind() == reflect.Slice || curTarget.Kind() == reflect.Array) && i < curTarget.Len() && len(keys) == curTarget.Len() {
-				nextTarget = curTarget.Index(i)
-			} else {
-				nextTarget = targetChild(curTarget, dataNode, key)
-			}
-			visit(nextData, nextTarget, present && dataOK, leftOut, depth+1, append(path[:len(path):len(path)], key), append(stars[:len(stars):len(stars)], key))
+			visit(nextData, itemTarget(curTarget, dataNode, keys, i), present && dataOK, leftOut, depth+1, append(path[:len(path):len(path)], key), append(stars[:len(stars):len(stars)], key))
 		}
 	}
 	visit(r.data, r.target, true, false, 0, nil, nil)
@@ -283,7 +290,65 @@ func (r *run) expand(base []string, pattern string) []match {
 	return found
 }
 
-// leafValue resolves the field value, presence, and leftOut state at a leaf.
+// expandConcrete resolves a wildcard-free pattern in one pass, without the
+// closure and per-step slice copies that wildcards need.
+func (r *run) expandConcrete(base []string, pattern string) match {
+	var path []string
+	var fullPath string
+	switch {
+	case len(base) == 0 && pattern != "" && !strings.Contains(pattern, "."):
+		path = []string{pattern}
+		fullPath = pattern
+	case len(base) == 1 && pattern != "" && !strings.Contains(pattern, "."):
+		path = []string{base[0], pattern}
+		fullPath = base[0] + "." + pattern
+	default:
+		var patSegs []string
+		if pattern != "" {
+			patSegs = strings.Split(pattern, ".")
+		}
+		path = make([]string, 0, len(base)+len(patSegs))
+		path = append(path, base...)
+		path = append(path, patSegs...)
+		fullPath = strings.Join(path, ".")
+	}
+
+	var dataNode any = r.data
+	targetNode := r.target
+	present := true
+	leftOut := false
+	for _, segment := range path {
+		curTarget, absentSometimes := unwrapTarget(targetNode)
+		if !r.hasData && absentSometimes {
+			leftOut = true
+			present = false
+		}
+		var dataOK bool
+		if r.hasData {
+			dataNode, dataOK = childOf(dataNode, segment)
+		}
+		targetNode = targetChild(curTarget, dataNode, segment)
+		if r.hasData {
+			present = present && dataOK
+		} else {
+			present = present && !absentSometimes && targetNode.IsValid()
+		}
+	}
+
+	ptr := pointerOf(path)
+	val, leafPresent, leafLeftOut := r.leafValue(ptr, dataNode, targetNode, present, leftOut)
+
+	return match{
+		base:     base,
+		segments: path,
+		path:     fullPath,
+		pointer:  ptr,
+		value:    val,
+		present:  leafPresent,
+		leftOut:  leafLeftOut,
+	}
+}
+
 func (r *run) leafValue(ptr jsontext.Pointer, dataNode any, targetNode reflect.Value, present, leftOut bool) (any, bool, bool) {
 	if !r.hasData {
 		cur, absentSometimes := unwrapTarget(targetNode)
@@ -347,8 +412,6 @@ func directTargetValue(cur reflect.Value) any {
 	return val
 }
 
-// inspectTarget walks r.target directly along segments for direct-struct mode
-// (!r.hasData) and returns the field's value, presence, and leftOut state.
 func (r *run) inspectTarget(segments []string) (any, bool, bool) {
 	v := r.target
 	for _, seg := range segments {
@@ -528,6 +591,18 @@ func targetChild(cur reflect.Value, dataNode any, seg string) reflect.Value {
 	return reflect.Value{}
 }
 
+// itemTarget returns the target element for the i-th of keys submitted for
+// cur. A slice or array whose length matches the submitted keys lines up by
+// position, so an index map such as {"5": ..., "9": ...} still reaches its
+// bound elements.
+func itemTarget(cur reflect.Value, node any, keys []string, i int) reflect.Value {
+	if cur.IsValid() && (cur.Kind() == reflect.Slice || cur.Kind() == reflect.Array) && i < cur.Len() && len(keys) == cur.Len() {
+		return cur.Index(i)
+	}
+
+	return targetChild(cur, node, keys[i])
+}
+
 func targetKeys(cur reflect.Value) []string {
 	switch cur.Kind() {
 	case reflect.Slice, reflect.Array:
@@ -638,7 +713,6 @@ func arrayKeys(submitted []string, length int) []string {
 	return keys
 }
 
-// lookupSegments returns the value at segments in data and whether it's there.
 func lookupSegments(data any, segments []string) (any, bool) {
 	node := data
 	for _, segment := range segments {
@@ -653,6 +727,21 @@ func lookupSegments(data any, segments []string) (any, bool) {
 }
 
 func pointerOf(segments []string) jsontext.Pointer {
+	switch len(segments) {
+	case 0:
+		return ""
+	case 1:
+		s := segments[0]
+		if !strings.ContainsAny(s, "~/") {
+			return jsontext.Pointer("/" + s)
+		}
+	case 2:
+		s0, s1 := segments[0], segments[1]
+		if !strings.ContainsAny(s0, "~/") && !strings.ContainsAny(s1, "~/") {
+			return jsontext.Pointer("/" + s0 + "/" + s1)
+		}
+	}
+
 	var ptr jsontext.Pointer
 	for _, segment := range segments {
 		ptr = ptr.AppendToken(segment)
@@ -662,6 +751,18 @@ func pointerOf(segments []string) jsontext.Pointer {
 }
 
 func segmentsOf(ptr jsontext.Pointer) []string {
+	s := string(ptr)
+	if s == "" {
+		return nil
+	}
+	if s[0] == '/' && strings.IndexByte(s, '~') < 0 {
+		rest := s[1:]
+		if strings.IndexByte(rest, '/') < 0 {
+			return []string{rest}
+		}
+		return strings.Split(rest, "/")
+	}
+
 	return slices.Collect(ptr.Tokens())
 }
 

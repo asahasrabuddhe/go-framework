@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.laravel.com/date"
@@ -39,12 +40,21 @@ var (
 		return ok
 	}}
 	// Alpha requires text containing only Unicode letters and marks.
-	Alpha = matching("alpha", regexp.MustCompile(`^[\pL\pM]+$`))
+	Alpha = Check{name: "alpha", passes: func(f validation.Field) bool {
+		text, ok := textOf(f)
+		return ok && isAlpha(text)
+	}}
 	// AlphaNum requires text containing only Unicode letters, marks, and digits.
-	AlphaNum = matching("alpha_num", regexp.MustCompile(`^[\pL\pM\pN]+$`))
+	AlphaNum = Check{name: "alpha_num", passes: func(f validation.Field) bool {
+		text, ok := textOf(f)
+		return ok && isAlphaNum(text)
+	}}
 	// AlphaDash requires text containing only Unicode letters, marks, digits,
 	// hyphens, and underscores.
-	AlphaDash = matching("alpha_dash", regexp.MustCompile(`^[\pL\pM\pN_-]+$`))
+	AlphaDash = Check{name: "alpha_dash", passes: func(f validation.Field) bool {
+		text, ok := textOf(f)
+		return ok && isAlphaDash(text)
+	}}
 	// ASCII requires text containing only 7-bit ASCII characters.
 	ASCII = Check{name: "ascii", passes: func(f validation.Field) bool {
 		text, ok := stringValue(f.Value)
@@ -77,6 +87,9 @@ var (
 // must share one type, so pass a typed slice such as []string rather than
 // []any.
 func In[T Scalar](values ...T) Check {
+	if ss, ok := any(values).([]string); ok {
+		return Check{name: "in", stringListOp: stringListIn, stringList: ss}
+	}
 	allowed := scalarTargets(values)
 
 	return Check{name: "in", passes: func(f validation.Field) bool {
@@ -87,11 +100,113 @@ func In[T Scalar](values ...T) Check {
 // NotIn requires the field not to equal any of values. For a list or map
 // field, none of its elements may equal any of values.
 func NotIn[T Scalar](values ...T) Check {
+	if ss, ok := any(values).([]string); ok {
+		return Check{name: "not_in", stringListOp: stringListNotIn, stringList: ss}
+	}
 	forbidden := scalarTargets(values)
 
 	return Check{name: "not_in", passes: func(f validation.Field) bool {
 		return everyItem(f, func(item validation.Field) bool { return !chosen(forbidden, item) })
 	}}
+}
+
+func (c Check) checkStringList(f validation.Field) bool {
+	if c.stringListOp == stringListIn {
+		if f.Empty() {
+			return false
+		}
+		if s, ok := f.Value.(string); ok {
+			return slices.Contains(c.stringList, s)
+		}
+		return everyItem(f, func(item validation.Field) bool {
+			return chosenString(c.stringList, item)
+		})
+	}
+	if s, ok := f.Value.(string); ok {
+		return !slices.Contains(c.stringList, s)
+	}
+
+	return everyItem(f, func(item validation.Field) bool {
+		return !chosenString(c.stringList, item)
+	})
+}
+
+func chosenString(values []string, f validation.Field) bool {
+	if s, ok := f.Value.(string); ok {
+		return slices.Contains(values, s)
+	}
+	targets := make([]scalarTarget, len(values))
+	for i, v := range values {
+		targets[i] = scalarTarget{text: v, isString: true}
+	}
+
+	return chosen(targets, f)
+}
+
+func isAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if !unicode.IsLetter(r) && !unicode.IsMark(r) {
+					return false
+				}
+			}
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isAlphaNum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r) {
+					return false
+				}
+			}
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isAlphaDash(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r) && r != '-' && r != '_' {
+					return false
+				}
+			}
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Same requires the field to equal the field pointed to by other.
@@ -194,7 +309,6 @@ func digits(name string, replace map[string]string, count func(int) bool) Check 
 	}
 }
 
-// stringValue extracts a string from a plain string or defined string type.
 func stringValue(value any) (string, bool) {
 	if value == nil {
 		return "", false
@@ -280,39 +394,39 @@ func scalarTargets[T Scalar](values []T) []scalarTarget {
 	return out
 }
 
+// matchesNumber reports whether the number n, spelled text, equals target,
+// comparing exactly when both parse as numbers and by text otherwise.
+func (target scalarTarget) matchesNumber(n *big.Rat, text string) bool {
+	if n != nil {
+		if target.rat != nil {
+			return n.Cmp(target.rat) == 0
+		}
+		if tr, ok := scalar.ParseRat(target.text); ok {
+			return n.Cmp(tr) == 0
+		}
+	}
+
+	return text == target.text
+}
+
+// checkboxText returns how an HTML checkbox submits b.
+func checkboxText(b bool) string {
+	if b {
+		return "1"
+	}
+
+	return ""
+}
+
 func matchesBoundScalar(bound any, f validation.Field, target scalarTarget, allowCheckbox bool) (matched, handled bool) {
 	switch v := bound.(type) {
 	case numeric.Decimal:
-		if fr, ok := scalar.ParseRat(v.String()); ok {
-			if target.rat != nil {
-				return fr.Cmp(target.rat) == 0, true
-			}
-			if tr, ok := scalar.ParseRat(target.text); ok {
-				return fr.Cmp(tr) == 0, true
-			}
-		}
-		return v.String() == target.text, true
+		fr, _ := scalar.ParseRat(v.String())
+		return target.matchesNumber(fr, v.String()), true
 	case big.Int:
-		fr := new(big.Rat).SetInt(&v)
-		if target.rat != nil {
-			return fr.Cmp(target.rat) == 0, true
-		}
-		if tr, ok := scalar.ParseRat(target.text); ok {
-			return fr.Cmp(tr) == 0, true
-		}
-		return v.String() == target.text, true
+		return target.matchesNumber(new(big.Rat).SetInt(&v), v.String()), true
 	case *big.Int:
-		if v == nil {
-			return false, true
-		}
-		fr := new(big.Rat).SetInt(v)
-		if target.rat != nil {
-			return fr.Cmp(target.rat) == 0, true
-		}
-		if tr, ok := scalar.ParseRat(target.text); ok {
-			return fr.Cmp(tr) == 0, true
-		}
-		return v.String() == target.text, true
+		return v != nil && target.matchesNumber(new(big.Rat).SetInt(v), v.String()), true
 	case time.Time:
 		if parsed, ok := datetime.Time(target.text); ok {
 			return v.Equal(parsed), true
@@ -335,19 +449,11 @@ func matchesBoundScalar(bound any, f validation.Field, target scalarTarget, allo
 		if target.text == strconv.FormatBool(b) {
 			return true, true
 		}
-		return allowCheckbox && target.text == map[bool]string{true: "1", false: ""}[b], true
+		return allowCheckbox && target.text == checkboxText(b), true
 	case rv.Kind() == reflect.String:
 		return rv.String() == target.text, true
 	case rv.CanInt(), rv.CanUint(), rv.CanFloat():
-		if br := boundRat(rv); br != nil {
-			if target.rat != nil {
-				return br.Cmp(target.rat) == 0, true
-			}
-			if tr, ok := scalar.ParseRat(target.text); ok {
-				return br.Cmp(tr) == 0, true
-			}
-		}
-		return canonicalNumberString(rv) == target.text, true
+		return target.matchesNumber(boundRat(rv), canonicalNumberString(rv)), true
 	}
 
 	return false, false
@@ -388,14 +494,8 @@ func matchesScalar(f validation.Field, target scalarTarget, allowCheckbox bool) 
 		return f.String() == target.text
 	}
 
-	if b, ok := f.Value.(bool); ok {
-		if target.text == map[bool]string{true: "1", false: ""}[b] {
-			return true
-		}
-	} else if rv := reflect.ValueOf(f.Value); rv.Kind() == reflect.Bool {
-		if target.text == map[bool]string{true: "1", false: ""}[rv.Bool()] {
-			return true
-		}
+	if rv := reflect.ValueOf(f.Value); rv.Kind() == reflect.Bool && target.text == checkboxText(rv.Bool()) {
+		return true
 	}
 
 	return f.String() == target.text
@@ -515,26 +615,33 @@ func equalBoundReflect(av, bv reflect.Value, seen map[seenPair]bool) bool {
 	}
 
 	if av.CanInterface() && bv.CanInterface() {
+		if av.Type() == plainStringType && bv.Type() != plainStringType {
+			av, bv = bv, av
+		}
 		ai, bi := av.Interface(), bv.Interface()
+		isString := bv.Type() == plainStringType
 		if ta, ok := ai.(time.Time); ok {
 			if tb, ok := bi.(time.Time); ok {
 				return ta.Equal(tb)
 			}
-			if bv.Type() == plainStringType {
+			if isString {
 				if parsed, ok := datetime.Time(bv.String()); ok {
 					return ta.Equal(parsed)
 				}
-			}
-		}
-		if tb, ok := bi.(time.Time); ok && av.Type() == plainStringType {
-			if parsed, ok := datetime.Time(av.String()); ok {
-				return tb.Equal(parsed)
 			}
 		}
 		if da, ok := ai.(numeric.Decimal); ok {
 			if db, ok := bi.(numeric.Decimal); ok {
 				return da.Equal(db)
 			}
+			if isString {
+				parsed, err := numeric.Parse(bv.String())
+				return err == nil && da.Equal(parsed)
+			}
+		}
+		if ba, ok := ai.(big.Int); ok && isString {
+			var parsed big.Int
+			return parsed.UnmarshalText([]byte(bv.String())) == nil && ba.Cmp(&parsed) == 0
 		}
 		if ra, okA := numericRat(ai); okA {
 			if rb, okB := numericRat(bi); okB {
@@ -545,27 +652,16 @@ func equalBoundReflect(av, bv reflect.Value, seen map[seenPair]bool) bool {
 		if _, okB := numericRat(bi); okB {
 			return false
 		}
-		if av.Type() == bv.Type() {
-			if ta, okA := textMarshalerOf(av); okA {
-				if tb, okB := textMarshalerOf(bv); okB {
-					ab, errA := ta.MarshalText()
-					bb, errB := tb.MarshalText()
-					if errA == nil && errB == nil {
-						return string(ab) == string(bb)
-					}
+		switch {
+		case av.Type() == bv.Type():
+			if aText, okA := marshalText(av); okA {
+				if bText, okB := marshalText(bv); okB {
+					return aText == bText
 				}
 			}
-		} else if bv.Type() == plainStringType {
-			if ta, okA := textMarshalerOf(av); okA {
-				if ab, errA := ta.MarshalText(); errA == nil {
-					return string(ab) == bv.String()
-				}
-			}
-		} else if av.Type() == plainStringType {
-			if tb, okB := textMarshalerOf(bv); okB {
-				if bb, errB := tb.MarshalText(); errB == nil {
-					return av.String() == string(bb)
-				}
+		case isString:
+			if aText, okA := marshalText(av); okA {
+				return aText == bv.String()
 			}
 		}
 	}
@@ -658,6 +754,19 @@ func unexportedOnly(v reflect.Value) any {
 	return cp.Interface()
 }
 
+func marshalText(rv reflect.Value) (string, bool) {
+	tm, ok := textMarshalerOf(rv)
+	if !ok {
+		return "", false
+	}
+	text, err := tm.MarshalText()
+	if err != nil {
+		return "", false
+	}
+
+	return string(text), true
+}
+
 func textMarshalerOf(rv reflect.Value) (encoding.TextMarshaler, bool) {
 	if !rv.IsValid() || !rv.CanInterface() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
 		return nil, false
@@ -731,7 +840,6 @@ func canonicalNumberString(rv reflect.Value) string {
 	return ""
 }
 
-// chosen reports whether a field's value matches any target in values.
 func chosen(values []scalarTarget, f validation.Field) bool {
 	return slices.ContainsFunc(values, func(target scalarTarget) bool {
 		return matchesScalar(f, target, true)
@@ -746,33 +854,11 @@ func everyItem(f validation.Field, passes func(validation.Field) bool) bool {
 	return passes(f)
 }
 
-// texts returns values as a request sends them: in their MarshalText form,
-// or else as their number, bool, or string, whatever their String methods
-// say.
-func texts[T Scalar](values []T) []string {
-	texts := make([]string, len(values))
-	for i, value := range values {
-		v := reflect.ValueOf(value)
-		if marshaler, ok := textMarshalerOf(v); ok {
-			if text, err := marshaler.MarshalText(); err == nil {
-				texts[i] = string(text)
-				continue
-			}
-		}
-
-		switch {
-		case v.Kind() == reflect.String:
-			texts[i] = v.String()
-		case v.Kind() == reflect.Bool:
-			texts[i] = strconv.FormatBool(v.Bool())
-		case v.CanInt():
-			texts[i] = strconv.FormatInt(v.Int(), 10)
-		case v.CanUint():
-			texts[i] = strconv.FormatUint(v.Uint(), 10)
-		default:
-			texts[i] = strconv.FormatFloat(v.Float(), 'f', -1, v.Type().Bits())
-		}
+func targetTexts(targets []scalarTarget) []string {
+	out := make([]string, len(targets))
+	for i, target := range targets {
+		out[i] = target.text
 	}
 
-	return texts
+	return out
 }

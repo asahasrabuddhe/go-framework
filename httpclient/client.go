@@ -69,6 +69,10 @@ type Client struct {
 	totalTimeout  time.Duration
 	beforeSending []func(req *http.Request) error
 	afterResponse []func(res *Response)
+	// pool is the transport that New made, which dials with each
+	// request's connectTimeout.
+	pool           *http.Transport
+	connectTimeout time.Duration
 
 	baseURL          string
 	header           http.Header
@@ -79,6 +83,7 @@ type Client struct {
 	retry            retry
 	retryWhen        func(err error, attempt int) bool
 	ensureSuccessful bool
+	redactURL        bool
 
 	// err is the first invalid option, which every request fails with.
 	err error
@@ -123,13 +128,17 @@ func (notFaked) TraceSummary() (string, string) { return "stray", "no fake answe
 // New creates a standalone [Client] with default timeouts (30 seconds overall,
 // 10 seconds to connect) using the provided [Options].
 func New(options Options) *Client {
+	pool := newTransport()
+
 	return &Client{
-		logger:    cmp.Or(options.Logger, slog.Default()),
-		basePath:  options.BasePath,
-		fake:      &fake.Slot[Fake]{},
-		transport: newTransport(10 * time.Second),
-		timeout:   30 * time.Second,
-		header:    http.Header{"User-Agent": {cmp.Or(options.UserAgent, "Laravel-Go")}},
+		logger:         cmp.Or(options.Logger, slog.Default()),
+		basePath:       options.BasePath,
+		fake:           &fake.Slot[Fake]{},
+		transport:      pool,
+		pool:           pool,
+		connectTimeout: 10 * time.Second,
+		timeout:        30 * time.Second,
+		header:         http.Header{"User-Agent": {cmp.Or(options.UserAgent, "Laravel-Go")}},
 	}
 }
 
@@ -140,11 +149,19 @@ func (c *Client) Fake(f Fake) bool {
 	return c.fake.Set(f)
 }
 
-// newTransport returns a transport with its own connections, which waits
-// up to connectTimeout to connect.
-func newTransport(connectTimeout time.Duration) *http.Transport {
+// connectTimeoutKey carries a request's connect timeout in its context.
+type connectTimeoutKey struct{}
+
+// newTransport returns a transport with its own connections, which waits as
+// long as each request's [Client.ConnectTimeout] to connect.
+func newTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		timeout, _ := ctx.Value(connectTimeoutKey{}).(time.Duration)
+		dialer := net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+
+		return dialer.DialContext(ctx, network, address)
+	}
 
 	return transport
 }
@@ -351,13 +368,15 @@ func (c *Client) TotalTimeout(timeout time.Duration) *Client {
 	return c.with(func(c *Client) { c.totalTimeout = timeout })
 }
 
-// ConnectTimeout returns a [Client] that uses a dedicated transport waiting up
-// to timeout to establish TCP connections, replacing the 10-second default and
-// any previous [Client.Transport]. Pass 0 for no connection timeout.
+// ConnectTimeout returns a [Client] that waits up to timeout to establish TCP
+// connections, replacing the 10-second default and any previous
+// [Client.Transport]. Pass 0 for no connection timeout. Requests still share
+// the client's pool of idle connections, whatever their connect timeouts.
 func (c *Client) ConnectTimeout(timeout time.Duration) *Client {
-	transport := newTransport(timeout)
-
-	return c.with(func(c *Client) { c.transport = transport })
+	return c.with(func(c *Client) {
+		c.transport = c.pool
+		c.connectTimeout = timeout
+	})
 }
 
 // Transport returns a [Client] that sends requests through transport, such as
@@ -421,6 +440,15 @@ func (c *Client) RetryWhen(retry func(err error, attempt int) bool) *Client {
 // whenever the response status code is outside the 2xx range.
 func (c *Client) EnsureSuccessful() *Client {
 	return c.with(func(c *Client) { c.ensureSuccessful = true })
+}
+
+// RedactURL returns a [Client] that omits each request URL's path, query
+// string, and fragment from traces, debug logs, and error messages, keeping
+// only its scheme and host (such as "https://hooks.slack.com"). Use RedactURL
+// for URLs whose path carries a secret, such as Slack or Discord incoming
+// webhooks.
+func (c *Client) RedactURL() *Client {
+	return c.with(func(c *Client) { c.redactURL = true })
 }
 
 // BeforeSending returns a [Client] that invokes hook on each attempt's

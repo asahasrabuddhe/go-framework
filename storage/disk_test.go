@@ -143,10 +143,10 @@ func TestReadingAndWriting(t *testing.T) {
 			t.Errorf("Get = %q, want the second Put's contents", got)
 		}
 
-		metadata, err := disk.Metadata(ctx, path)
+		metadata, err := disk.Stat(ctx, path)
 		must(t, err)
 		if metadata.Size != 21 || !strings.HasPrefix(metadata.ContentType, "text/csv") || time.Since(metadata.LastModified) > time.Minute {
-			t.Errorf("Metadata = %+v, want 21 bytes of text/csv modified just now", metadata)
+			t.Errorf("Stat = %+v, want 21 bytes of text/csv modified just now", metadata)
 		}
 
 		if exists, err := disk.Exists(ctx, path); err != nil || !exists {
@@ -263,6 +263,29 @@ func TestDirectories(t *testing.T) {
 		}
 		if exists, err := disk.DirectoryExists(ctx, dir+"/b"); err != nil || exists {
 			t.Errorf("DirectoryExists(b) after DeleteDirectory = %v, %v", exists, err)
+		}
+	})
+}
+
+func TestDeleteDirectoryLeavesFiles(t *testing.T) {
+	eachDisk(t, func(t *testing.T, disk *storage.Disk, dir string) {
+		ctx := t.Context()
+		report := dir + "/report.txt"
+		must(t, disk.Put(ctx, report, []byte("important")))
+		must(t, disk.Put(ctx, dir+"/nested/item.txt", []byte("nested")))
+
+		must(t, disk.DeleteDirectory(ctx, report))
+		if exists, err := disk.Exists(ctx, report); err != nil || !exists {
+			t.Errorf("Exists(report.txt) after DeleteDirectory(report.txt) = %v, %v; want true, nil", exists, err)
+		}
+		must(t, disk.DeleteDirectory(ctx, dir+"/missing"))
+
+		must(t, disk.DeleteDirectory(ctx, dir+"/nested"))
+		if exists, err := disk.DirectoryExists(ctx, dir+"/nested"); err != nil || exists {
+			t.Errorf("DirectoryExists(nested) after DeleteDirectory = %v, %v; want false, nil", exists, err)
+		}
+		if exists, err := disk.Exists(ctx, report); err != nil || !exists {
+			t.Errorf("Exists(report.txt) after deleting sibling directory = %v, %v; want true, nil", exists, err)
 		}
 	})
 }
@@ -488,6 +511,30 @@ func TestInvalidConfiguration(t *testing.T) {
 	}
 }
 
+// A built disk isn't served, so it can't have a mount or URLs, but it can
+// read through to a configured disk.
+func TestBuiltDisks(t *testing.T) {
+	disk := open(t, map[string]config.Disk{"main": config.LocalDisk{Root: t.TempDir()}})
+	ctx := t.Context()
+	must(t, disk.Put(ctx, "notes/configured.txt", []byte("configured")))
+
+	if _, err := disk.Build(config.LocalDisk{Root: t.TempDir(), Mount: "/notes"}); err == nil {
+		t.Error("Build of a local disk with a mount succeeded")
+	}
+	built, err := disk.Build(config.LocalDisk{Root: t.TempDir(), Public: true})
+	must(t, err)
+	must(t, built.Put(ctx, "notes/built.txt", []byte("built")))
+	if _, err := built.URL(ctx, "notes/built.txt"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("URL on a built disk = %v, want errors.ErrUnsupported", err)
+	}
+
+	through, err := disk.Build(config.ReadThroughDisk{Primary: "main", Fallback: "main", Promotion: config.PromoteNever})
+	must(t, err)
+	if got, err := through.Get(ctx, "notes/configured.txt"); err != nil || string(got) != "configured" {
+		t.Errorf("Get through a built read-through disk = %q, %v", got, err)
+	}
+}
+
 // A disk without keys signs with the credentials the default AWS chain
 // finds. When it finds none, the disk's operations fail with an error that
 // says where it looked.
@@ -708,10 +755,15 @@ func fakeS3(t *testing.T, bucket string) config.S3Disk {
 	}))
 	t.Cleanup(server.Close)
 
+	return s3At(server.URL, bucket)
+}
+
+// s3At returns a path-style S3 disk for bucket on the server at endpoint.
+func s3At(endpoint, bucket string) config.S3Disk {
 	return config.S3Disk{
 		Bucket:      bucket,
 		Region:      "us-east-1",
-		Endpoint:    server.URL,
+		Endpoint:    endpoint,
 		PathStyle:   true,
 		Credentials: config.AWSCredentials{AccessKeyID: "AKID", SecretAccessKey: "secret"},
 	}
@@ -834,15 +886,7 @@ func TestS3ReadsGzipEncodedObject(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	disk := open(t, map[string]config.Disk{
-		"main": config.S3Disk{
-			Bucket:      "acme",
-			Region:      "us-east-1",
-			Endpoint:    server.URL,
-			PathStyle:   true,
-			Credentials: config.AWSCredentials{AccessKeyID: "AKID", SecretAccessKey: "secret"},
-		},
-	})
+	disk := open(t, map[string]config.Disk{"main": s3At(server.URL, "acme")})
 	ctx := t.Context()
 
 	size, err := disk.Size(ctx, key)
@@ -897,15 +941,7 @@ func TestS3ReadsChunkedObject(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	disk := open(t, map[string]config.Disk{
-		"main": config.S3Disk{
-			Bucket:      "acme",
-			Region:      "us-east-1",
-			Endpoint:    server.URL,
-			PathStyle:   true,
-			Credentials: config.AWSCredentials{AccessKeyID: "AKID", SecretAccessKey: "secret"},
-		},
-	})
+	disk := open(t, map[string]config.Disk{"main": s3At(server.URL, "acme")})
 	ctx := t.Context()
 
 	got, err := disk.Get(ctx, key)

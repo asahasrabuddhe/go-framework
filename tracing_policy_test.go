@@ -38,10 +38,14 @@ import (
 	"go.laravel.com/mail"
 	"go.laravel.com/mail/resend"
 	"go.laravel.com/mail/ses"
+	"go.laravel.com/notification"
+	"go.laravel.com/process"
+	"go.laravel.com/processtest"
 	"go.laravel.com/queue"
 	"go.laravel.com/redis"
 	"go.laravel.com/routing"
 	"go.laravel.com/schedule"
+	"go.laravel.com/slack"
 	"go.laravel.com/sms"
 	"go.laravel.com/web"
 )
@@ -63,11 +67,20 @@ const (
 
 var markers = []string{markerEmail, markerPhone, markerSubject, markerBody, markerBound, markerLiteral, markerRedis, markerResponse, markerQuery, markerJSON}
 
-// leakMail is an email whose recipient, subject, and body are markers.
 type leakMail struct{}
 
 func (leakMail) Build() mail.Message {
 	return mail.Message{Subject: markerSubject, HTML: "<p>" + markerBody + "</p>", Text: markerBody}
+}
+
+type slackPolicyTarget struct{ webhook string }
+
+func (t slackPolicyTarget) SlackRoute() slack.Route { return slack.Route{Webhook: t.webhook} }
+
+type slackPolicyNotice struct{}
+
+func (slackPolicyNotice) Messages(slackPolicyTarget) (notification.Messages, error) {
+	return notification.Messages{Channels: []any{slack.Message{Text: "Hi"}}}, nil
 }
 
 // echoingProvider rejects every request to Resend's, SES's, and Telnyx's
@@ -92,9 +105,6 @@ func echoingProvider(t *testing.T) *httptest.Server {
 	return server
 }
 
-// TestExportedSpansHoldNoPlantedValues runs each traced path with planted
-// values, and checks that no exported span, attribute, event, or status
-// holds one, while each path still records its span.
 func TestExportedSpansHoldNoPlantedValues(t *testing.T) {
 	redisURL := os.Getenv("LARAVEL_TEST_REDIS_URL")
 	if redisURL == "" {
@@ -181,7 +191,7 @@ func TestExportedSpansHoldNoPlantedValues(t *testing.T) {
 				return web.NoContent()
 			})
 			route.Get("/redis", func(r *web.Request) *web.Response {
-				client := redis.Default(r)
+				client := redis.From(r)
 				if err := client.Set(r, "leaks", markerRedis, 0).Err(); err != nil {
 					return web.Fail(err)
 				}
@@ -258,24 +268,15 @@ func exportedText(span tracetest.SpanStub) string {
 	return b.String()
 }
 
-// A conformanceRow is one span type: how to make the span, and what it must
-// export.
 type conformanceRow struct {
-	name string
-	// needs names the environment variable the row needs, if any.
-	needs string
-	// setup adds the routes, commands, and settings that make the span.
-	setup func(t *testing.T, options *laravel.Options)
-	// run makes the span.
-	run func(t *testing.T, client *laraveltest.Client)
-	// span names the span, and index picks one of several with its name.
-	span  string
-	index int
-	kind  trace.SpanKind
-	// attrs are attributes the span must export, as they're emitted.
-	attrs map[string]string
-	// failed is set for a span that fails, with its error.type and status
-	// description.
+	name                   string
+	needs                  string // environment variable required to run the row
+	setup                  func(t *testing.T, options *laravel.Options)
+	run                    func(t *testing.T, client *laraveltest.Client)
+	span                   string
+	index                  int // picks one of several spans sharing span's name
+	kind                   trace.SpanKind
+	attrs                  map[string]string
 	failed                 bool
 	errorType, description string
 }
@@ -300,11 +301,11 @@ func running(name string) func(*testing.T, *laraveltest.Client) {
 	return func(_ *testing.T, client *laraveltest.Client) { client.Command(name) }
 }
 
-// onDatabase points the application at the database the environment
-// variable names.
-func onDatabase(variable string, handler func(r *web.Request) *web.Response) func(*testing.T, *laravel.Options) {
+// onDatabase points the application at url, after expanding the environment
+// variables in it, such as $LARAVEL_TEST_POSTGRES_URL.
+func onDatabase(url string, handler func(r *web.Request) *web.Response) func(*testing.T, *laravel.Options) {
 	return func(t *testing.T, options *laravel.Options) {
-		options.Config.Database.URL = os.Getenv(variable)
+		options.Config.Database.URL = os.ExpandEnv(url)
 		options.Drivers = databaseDrivers
 		onRoute("/query", handler)(t, options)
 	}
@@ -421,7 +422,7 @@ var conformance = []conformanceRow{
 	},
 	{
 		name:  "a failed query on SQLite",
-		setup: func(t *testing.T, options *laravel.Options) { onDatabaseURL(t, options, "sqlite::memory:") },
+		setup: onDatabase("sqlite::memory:", failingQuery),
 		run:   getting("/query"),
 		span:  "SELECT apptest_missing", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"db.system.name": "sqlite", "db.operation.name": "SELECT"},
@@ -430,7 +431,7 @@ var conformance = []conformanceRow{
 	{
 		name:  "a failed query on PostgreSQL",
 		needs: "LARAVEL_TEST_POSTGRES_URL",
-		setup: onDatabase("LARAVEL_TEST_POSTGRES_URL", failingQuery),
+		setup: onDatabase("$LARAVEL_TEST_POSTGRES_URL", failingQuery),
 		run:   getting("/query"),
 		span:  "SELECT apptest_missing", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"db.system.name": "postgresql", "db.response.status_code": "42P01"},
@@ -439,7 +440,7 @@ var conformance = []conformanceRow{
 	{
 		name:  "a failed query on MySQL",
 		needs: "LARAVEL_TEST_MYSQL_URL",
-		setup: onDatabase("LARAVEL_TEST_MYSQL_URL", failingQuery),
+		setup: onDatabase("$LARAVEL_TEST_MYSQL_URL", failingQuery),
 		run:   getting("/query"),
 		span:  "SELECT apptest_missing", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"db.system.name": "mysql", "db.response.status_code": "1146"},
@@ -448,7 +449,7 @@ var conformance = []conformanceRow{
 	{
 		name:  "a server span for an app error wrapping a failed query",
 		needs: "LARAVEL_TEST_POSTGRES_URL",
-		setup: onDatabase("LARAVEL_TEST_POSTGRES_URL", func(r *web.Request) *web.Response {
+		setup: onDatabase("$LARAVEL_TEST_POSTGRES_URL", func(r *web.Request) *web.Response {
 			_, err := db.Exec(r, "select * from apptest_missing")
 			return web.Fail(fmt.Errorf("charge: %w", err))
 		}),
@@ -462,7 +463,7 @@ var conformance = []conformanceRow{
 		setup: func(t *testing.T, options *laravel.Options) {
 			options.Config.Redis.Connections = map[string]config.RedisConnection{"default": {URL: os.Getenv("LARAVEL_TEST_REDIS_URL"), DB: 9}}
 			onRoute("/redis", func(r *web.Request) *web.Response {
-				_ = redis.Default(r).Do(r, "BREWCOFFEE").Err()
+				_ = redis.From(r).Do(r, "BREWCOFFEE").Err()
 				return web.NoContent()
 			})(t, options)
 		},
@@ -488,7 +489,7 @@ var conformance = []conformanceRow{
 		setup: onProvider(func(r *web.Request) error {
 			return mail.Use("resend").To(mail.Address{Email: "a@example.com"}).Send(r, tracedMail{})
 		}),
-		run:  func(_ *testing.T, client *laraveltest.Client) { client.Get("/send") },
+		run:  getting("/send"),
 		span: "mail.send", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"mail.transport": "resend"},
 		failed: true, errorType: "422", description: "Resend rejected the email with HTTP 422",
@@ -498,7 +499,7 @@ var conformance = []conformanceRow{
 		setup: onProvider(func(r *web.Request) error {
 			return mail.Use("ses").To(mail.Address{Email: "a@example.com"}).Send(r, tracedMail{})
 		}),
-		run:  func(_ *testing.T, client *laraveltest.Client) { client.Get("/send") },
+		run:  getting("/send"),
 		span: "mail.send", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"mail.transport": "ses"},
 		failed: true, errorType: "422", description: "SES rejected the email with HTTP 422",
@@ -506,7 +507,7 @@ var conformance = []conformanceRow{
 	{
 		name:  "an SMS that Telnyx rejects",
 		setup: onProvider(func(r *web.Request) error { return sms.Use("telnyx").To("+15550000001").Send(r, "hi") }),
-		run:   func(_ *testing.T, client *laraveltest.Client) { client.Get("/send") },
+		run:   getting("/send"),
 		span:  "sms.send", kind: trace.SpanKindClient,
 		attrs:  map[string]string{"sms.driver": "telnyx"},
 		failed: true, errorType: "422", description: "Telnyx rejected the message with HTTP 422",
@@ -581,6 +582,49 @@ var conformance = []conformanceRow{
 		failed: true, errorType: "signal", description: "the process exited with a signal",
 	},
 	{
+		name: "a process that times out",
+		setup: onRoute("/import", func(r *web.Request) *web.Response {
+			_, err := process.Run(r, "bash", "import.sh")
+			return web.Fail(err)
+		}),
+		run: func(_ *testing.T, client *laraveltest.Client) {
+			processtest.New(client).Respond("*", processtest.TimedOut(processtest.Result{Output: markerBody}))
+			client.Get("/import")
+		},
+		span: "GET /import", kind: trace.SpanKindServer,
+		failed: true, errorType: "timeout", description: "the process timed out",
+	},
+	{
+		name: "a redacted HTTP request",
+		setup: onRoute("/webhook", func(r *web.Request) *web.Response {
+			if _, err := httpclient.RedactURL().Post(r, "https://discord.com/api/webhooks/1/"+markerQuery); err != nil {
+				return web.Fail(err)
+			}
+			return web.NoContent()
+		}),
+		run: func(_ *testing.T, client *laraveltest.Client) {
+			httpclienttest.New(client).Respond("discord.com/*", httpclienttest.Text("ok"))
+			client.Get("/webhook")
+		},
+		span: "POST", kind: trace.SpanKindClient,
+		attrs: map[string]string{"http.request.method": "POST", "url.full": "https://discord.com", "server.address": "discord.com", "server.port": "443", "http.response.status_code": "200"},
+	},
+	{
+		name: "a Slack webhook post",
+		setup: onRoute("/slack", func(r *web.Request) *web.Response {
+			if err := notification.Send(r, slackPolicyNotice{}, slackPolicyTarget{webhook: "https://hooks.slack.com/services/T0/B0/" + markerQuery}); err != nil {
+				return web.Fail(err)
+			}
+			return web.NoContent()
+		}),
+		run: func(_ *testing.T, client *laraveltest.Client) {
+			httpclienttest.New(client).Respond("hooks.slack.com/*", httpclienttest.Text("ok"))
+			client.Get("/slack")
+		},
+		span: "POST", kind: trace.SpanKindClient,
+		attrs: map[string]string{"http.request.method": "POST", "url.full": "https://hooks.slack.com", "server.address": "hooks.slack.com", "server.port": "443", "http.response.status_code": "200"},
+	},
+	{
 		name: "a job that fails without an error",
 		setup: func(t *testing.T, options *laravel.Options) {
 			options.Jobs = []any{abandonedJob{}}
@@ -649,7 +693,6 @@ type wordCount int
 
 func (c wordCount) MarshalJSON() ([]byte, error) { return json.Marshal(fmt.Sprint(int(c))) }
 
-// abandonedJob fails without an error.
 type abandonedJob struct{}
 
 func (abandonedJob) JobName() string { return "reports.abandon" }
@@ -703,14 +746,6 @@ func TestLogLinesExportByTheirSource(t *testing.T) {
 	}
 }
 
-// onDatabaseURL points the application at url, with the route that runs a
-// failing query.
-func onDatabaseURL(t *testing.T, options *laravel.Options, url string) {
-	options.Config.Database.URL = url
-	options.Drivers = databaseDrivers
-	onRoute("/query", failingQuery)(t, options)
-}
-
 func retried(r *web.Request) *web.Response {
 	_, _ = httpclient.Retry(2, time.Millisecond).Get(r, "https://api.example.com/flaky")
 	return web.NoContent()
@@ -728,8 +763,6 @@ func retrying(_ *testing.T, client *laraveltest.Client) {
 	client.Get("/retry")
 }
 
-// TestSpansConformToTheExportPolicy checks each span type's kind, attributes,
-// and, for a failure, its error.type and status description.
 func TestSpansConformToTheExportPolicy(t *testing.T) {
 	for _, row := range conformance {
 		t.Run(row.name, func(t *testing.T) {

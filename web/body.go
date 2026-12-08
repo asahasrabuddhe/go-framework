@@ -77,7 +77,9 @@ func (r *Request) PeekBody(n int) ([]byte, error) {
 
 // JSON unmarshals the request body as JSON into a new value of type T (such as
 // a struct or slice) while leaving r.Body buffered and readable again. It
-// returns a 400 [*Error] if the body is empty, unreadable, or malformed JSON.
+// returns a 400 [*Error] if the body is empty, unreadable, or malformed JSON,
+// and a 413 [*Error] if the body exceeds its [Limits] or its JSON keys add up
+// to more than ten times [Limits.Body].
 func (r *Request) JSON[T any]() (T, error) {
 	var dst T
 	err := r.JSONInto(&dst)
@@ -95,7 +97,7 @@ func (r *Request) JSONInto(dst any) error {
 	if err != nil {
 		return err
 	}
-	if err := checkJSONLimits(raw, -1); err != nil {
+	if err := checkJSONLimits(raw, -1, maxJSONKeyBytes(r.state.limits.Body)); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
@@ -118,7 +120,7 @@ func (r *Request) readJSON() (map[string]any, error) {
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil, err
 	}
-	if err := checkJSONLimits(raw, r.state.limits.Fields); err != nil {
+	if err := checkJSONLimits(raw, r.state.limits.Fields, maxJSONKeyBytes(r.state.limits.Body)); err != nil {
 		return nil, err
 	}
 
@@ -137,12 +139,36 @@ func (r *Request) readJSON() (map[string]any, error) {
 	return object, nil
 }
 
+// jsonKeyBytesMultiplier scales a route's Limits.Body to the cumulative byte
+// length of all JSON keys and array indexes (each counted with its parent
+// prefix): 20 MiB at the default 2 MiB body limit.
+const jsonKeyBytesMultiplier = 10
+
+func maxJSONKeyBytes(bodyLimit int64) int64 {
+	if bodyLimit < 0 {
+		return -1
+	}
+	if bodyLimit > math.MaxInt64/jsonKeyBytesMultiplier {
+		return math.MaxInt64
+	}
+
+	return bodyLimit * jsonKeyBytesMultiplier
+}
+
 // checkJSONLimits scans raw before json.Unmarshal allocates, rejecting JSON
-// nested deeper than maxInputNesting levels and (when maxFields >= 0) payloads
-// with more than maxFields object members and array elements.
-func checkJSONLimits(raw []byte, maxFields int) error {
+// nested deeper than maxInputNesting levels, payloads with more than maxFields
+// object members and array elements (when maxFields >= 0), and payloads whose
+// cumulative key bytes exceed maxKeyBytes (when maxKeyBytes >= 0).
+func checkJSONLimits(raw []byte, maxFields int, maxKeyBytes int64) error {
 	dec := jsontext.NewDecoder(bytes.NewReader(raw))
 	fields := 0
+	var keyBytes int64
+	var nextPrefix int64
+	var prefixes []int64
+	if maxKeyBytes >= 0 {
+		prefixes = make([]int64, 0, maxInputNesting+1)
+	}
+
 	for {
 		depth := dec.StackDepth()
 		var parentKind jsontext.Kind
@@ -163,16 +189,56 @@ func checkJSONLimits(raw []byte, maxFields int) error {
 				Message: fmt.Sprintf("The request body is nested more than %d levels deep.", maxInputNesting),
 			}
 		}
-		if maxFields >= 0 && depth > 0 {
-			isMember := parentKind == '{' && parentLen%2 == 0 && tok.Kind() != '}'
-			isElement := parentKind == '[' && tok.Kind() != ']'
+
+		kind := tok.Kind()
+		if depth > 0 {
+			isMember := parentKind == '{' && parentLen%2 == 0 && kind != '}'
+			isElement := parentKind == '[' && kind != ']'
 			if isMember || isElement {
-				if fields++; fields > maxFields {
-					return tooManyFields(maxFields)
+				if maxFields >= 0 {
+					if fields++; fields > maxFields {
+						return tooManyFields(maxFields)
+					}
+				}
+				if maxKeyBytes >= 0 {
+					var keyLen int64
+					if isMember && kind == '"' {
+						keyLen = int64(len(tok.String()))
+					} else if isElement {
+						keyLen = decimalDigits(parentLen)
+					}
+					parentPrefix := prefixes[len(prefixes)-1]
+					keyBytes += parentPrefix + keyLen
+					if keyBytes > maxKeyBytes {
+						return postTooLarge(fmt.Sprintf("the JSON body's keys add up to more than their %s limit (Limits.Body)", size(maxKeyBytes)))
+					}
+					nextPrefix = parentPrefix + keyLen + 1
+				}
+			}
+		}
+
+		if maxKeyBytes >= 0 {
+			switch kind {
+			case '{', '[':
+				prefixes = append(prefixes, nextPrefix)
+				nextPrefix = 0
+			case '}', ']':
+				if len(prefixes) > 0 {
+					prefixes = prefixes[:len(prefixes)-1]
 				}
 			}
 		}
 	}
+}
+
+func decimalDigits(n int64) int64 {
+	digits := int64(1)
+	for n >= 10 {
+		n /= 10
+		digits++
+	}
+
+	return digits
 }
 
 // jsonNumbers preserves exact integer precision past 2^53 (int64 and uint64)
@@ -189,13 +255,17 @@ func (in *input) jsonNumbers() json.Options {
 			return err
 		}
 		text := string(raw)
-		if integer, err := strconv.ParseInt(text, 10, 64); err == nil && (integer > 1<<53 || integer < -1<<53) {
-			*value = integer
-			return nil
-		}
-		if unsigned, err := strconv.ParseUint(text, 10, 64); err == nil && unsigned > math.MaxInt64 {
-			*value = unsigned
-			return nil
+		if len(text) > 15 && !strings.ContainsAny(text, ".eE") {
+			if integer, err := strconv.ParseInt(text, 10, 64); err == nil && (integer > 1<<53 || integer < -1<<53) {
+				*value = integer
+				return nil
+			}
+			if text[0] != '-' {
+				if unsigned, err := strconv.ParseUint(text, 10, 64); err == nil && unsigned > math.MaxInt64 {
+					*value = unsigned
+					return nil
+				}
+			}
 		}
 
 		number, err := strconv.ParseFloat(text, 64)
@@ -326,10 +396,10 @@ func pointerOf(segments []string) jsontext.Pointer {
 func listed(files map[jsontext.Pointer][]*Upload) map[jsontext.Pointer][]*Upload {
 	counts := map[jsontext.Pointer]int{}
 	for key := range files {
-		last := key.LastToken()
-		parent := key.Parent()
-		if i, err := strconv.Atoi(last); parent != "" && err == nil && strconv.Itoa(i) == last {
-			counts[parent]++
+		if parent := key.Parent(); parent != "" {
+			if _, ok := parseIndex(key.LastToken()); ok {
+				counts[parent]++
+			}
 		}
 	}
 	lists := slices.SortedFunc(maps.Keys(counts), func(a, b jsontext.Pointer) int {

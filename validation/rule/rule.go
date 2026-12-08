@@ -22,25 +22,56 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 
+	"go.laravel.com/internal/dot"
 	"go.laravel.com/validation"
+)
+
+func init() {
+	dot.RuleSkipResolve = func(r any) bool {
+		c, ok := r.(Check)
+		return ok && c.otherPtr == nil
+	}
+}
+
+type sizeOp uint8
+
+const (
+	sizeOpNone sizeOp = iota
+	sizeOpMin
+	sizeOpMax
+	sizeOpBetween
+	sizeOpEq
+)
+
+type stringListOp uint8
+
+const (
+	stringListNone stringListOp = iota
+	stringListIn
+	stringListNotIn
 )
 
 // Check is a built-in [validation.Rule] whose error message can be customized
 // with [Check.Message].
 type Check struct {
-	name      string
-	implicit  bool
-	message   string
-	otherPtr  any
-	otherPath string
-	passes    func(f validation.Field) bool
-	passesCtx func(ctx context.Context, f validation.Field) bool
-	passesRef func(f validation.Field, other string) bool
-	// replace returns the values of the message's placeholders.
-	replace    func(f validation.Field) map[string]string
-	replaceRef func(f validation.Field, other string) map[string]string
+	name         string
+	implicit     bool
+	sizeOp       sizeOp
+	boundAKind   numBoundKind
+	boundBKind   numBoundKind
+	stringListOp stringListOp
+	message      string
+	otherPtr     any
+	otherPath    string
+	passes       func(f validation.Field) bool
+	passesCtx    func(ctx context.Context, f validation.Field) bool
+	passesRef    func(f validation.Field, other string) bool
+	replace      func(f validation.Field) map[string]string
+	replaceRef   func(f validation.Field, other string) map[string]string
+	boundA       uint64
+	boundB       uint64
+	stringList   []string
 }
 
 // Message returns a copy of c that reports text instead of the rule's default
@@ -56,6 +87,10 @@ func (c Check) Message(text string) Check {
 func (c Check) Validate(ctx context.Context, f validation.Field) error {
 	var ok bool
 	switch {
+	case c.sizeOp != sizeOpNone:
+		ok = c.checkSize(f)
+	case c.stringListOp != stringListNone:
+		ok = c.checkStringList(f)
 	case c.passesRef != nil:
 		if c.otherPath == "" && c.otherPtr != nil {
 			panic(fmt.Sprintf("validation: rule.%s must be used inside validation.For", c.name))
@@ -71,9 +106,12 @@ func (c Check) Validate(ctx context.Context, f validation.Field) error {
 	}
 
 	failure := &validation.Failure{Rule: c.name, Message: c.message}
-	if c.replaceRef != nil {
+	switch {
+	case c.sizeOp != sizeOpNone:
+		failure.Replace = c.sizeReplace()
+	case c.replaceRef != nil:
 		failure.Replace = c.replaceRef(f, c.otherPath)
-	} else if c.replace != nil {
+	case c.replace != nil:
 		failure.Replace = c.replace(f)
 	}
 
@@ -212,29 +250,26 @@ func Message(r validation.Rule, text string) validation.Rule {
 		return nil
 	}
 	if each, ok := r.(EachRule); ok {
-		wrapped := make([]validation.Rule, 0, len(each.rules))
-		for _, item := range each.rules {
-			if item == nil {
-				continue
-			}
-			wrapped = append(wrapped, Message(item, text))
-		}
-		each.rules = wrapped
+		each.rules = wrapMessages(each.rules, text)
 		return each
 	}
 	if group, ok := r.(interface{ UnwrapRules() []validation.Rule }); ok {
-		inner := group.UnwrapRules()
-		wrapped := make([]validation.Rule, 0, len(inner))
-		for _, item := range inner {
-			if item == nil {
-				continue
-			}
-			wrapped = append(wrapped, Message(item, text))
-		}
-		return whenGroup{rules: wrapped}
+		return whenGroup{rules: wrapMessages(group.UnwrapRules(), text)}
 	}
 
 	return customMessage{inner: r, text: text}
+}
+
+func wrapMessages(rules []validation.Rule, text string) []validation.Rule {
+	wrapped := make([]validation.Rule, 0, len(rules))
+	for _, item := range rules {
+		if item == nil {
+			continue
+		}
+		wrapped = append(wrapped, Message(item, text))
+	}
+
+	return wrapped
 }
 
 type customMessage struct {
@@ -283,8 +318,6 @@ func (m customMessage) ResolveField(resolve func(ptr any) string) validation.Rul
 	return m
 }
 
-// fixed returns a replace function for placeholders that don't depend on the
-// field.
 func fixed(values map[string]string) func(validation.Field) map[string]string {
 	return func(validation.Field) map[string]string { return values }
 }
@@ -325,8 +358,4 @@ type Number interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 |
 		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 |
 		~float32 | ~float64
-}
-
-func format(n float64) string {
-	return strconv.FormatFloat(n, 'f', -1, 64)
 }

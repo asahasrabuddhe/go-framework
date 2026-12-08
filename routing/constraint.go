@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 
 	"go.laravel.com/web"
 )
@@ -20,31 +21,54 @@ import (
 // parameters are not checked.
 type Constraint func(value string) bool
 
-var (
-	number       = regexp.MustCompile(`^[0-9]+$`)
-	alpha        = regexp.MustCompile(`^[a-zA-Z]+$`)
-	alphaNumeric = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
-	uuid         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	ulid         = regexp.MustCompile(`^[0-7][0-9a-hjkmnp-tv-zA-HJKMNP-TV-Z]{25}$`)
-)
-
 // Number matches non-empty ASCII digit strings, such as "42".
-func Number(value string) bool { return number.MatchString(value) }
+func Number(value string) bool {
+	return every(value, isDigit)
+}
 
 // Alpha matches non-empty ASCII letter strings, such as "taylor".
-func Alpha(value string) bool { return alpha.MatchString(value) }
+func Alpha(value string) bool {
+	return every(value, isLetter)
+}
 
 // AlphaNumeric matches non-empty ASCII letter and digit strings, such as
 // "abc123".
-func AlphaNumeric(value string) bool { return alphaNumeric.MatchString(value) }
+func AlphaNumeric(value string) bool {
+	return every(value, func(c byte) bool { return isLetter(c) || isDigit(c) })
+}
 
 // UUID matches a canonical UUID in any letter case, such as
 // "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d".
-func UUID(value string) bool { return uuid.MatchString(value) }
+func UUID(value string) bool {
+	if len(value) != 36 {
+		return false
+	}
+	for i := range len(value) {
+		switch i {
+		case 8, 13, 18, 23:
+			if value[i] != '-' {
+				return false
+			}
+		default:
+			if !isHex(value[i]) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// crockford is the alphabet of a ULID, in both letter cases.
+const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghjkmnpqrstvwxyz"
 
 // ULID matches a canonical ULID in any letter case, such as
 // "01ARZ3NDEKTSV4RRFFQ69G5FAV".
-func ULID(value string) bool { return ulid.MatchString(value) }
+func ULID(value string) bool {
+	// The first character holds the top bits of a 48-bit timestamp.
+	return len(value) == 26 && '0' <= value[0] && value[0] <= '7' &&
+		every(value[1:], func(c byte) bool { return strings.IndexByte(crockford, c) >= 0 })
+}
 
 // In returns a [Constraint] that accepts only exact matches from values:
 //
@@ -144,3 +168,22 @@ func (route *Route) constrained(handler web.Handler) web.Handler {
 		return handler(r)
 	}
 }
+
+// every reports whether value is non-empty and accepts holds for each of its
+// bytes.
+func every(value string, accepts func(c byte) bool) bool {
+	if value == "" {
+		return false
+	}
+	for i := range len(value) {
+		if !accepts(value[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isDigit(c byte) bool  { return '0' <= c && c <= '9' }
+func isLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+func isHex(c byte) bool    { return isDigit(c) || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F' }

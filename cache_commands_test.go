@@ -26,13 +26,8 @@ func databaseCacheApplication(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
-	for _, statement := range []string{
-		`create table cache ("key" varchar(255) primary key, value text not null, expiration datetime not null)`,
-		`create table cache_locks ("key" varchar(255) primary key, owner varchar(255) not null, expiration datetime not null)`,
-	} {
-		if _, err := app.db.Exec(t.Context(), statement); err != nil {
-			t.Fatal(err)
-		}
+	if err := cache.CreateTables(app.Context(t.Context())); err != nil {
+		t.Fatal(err)
 	}
 
 	return app
@@ -44,7 +39,7 @@ func TestCacheClearEmptiesTheStoreItIsGiven(t *testing.T) {
 	if err := cache.Put(ctx, "greeting", "hello", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.Named(ctx, "database").Put(ctx, "report", "monthly", time.Hour); err != nil {
+	if err := cache.Use("database").Put(ctx, "report", "monthly", time.Hour); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,7 +47,7 @@ func TestCacheClearEmptiesTheStoreItIsGiven(t *testing.T) {
 	if err != nil || stderr != "Cache store `database` cleared.\n" {
 		t.Errorf("cache:clear database printed %q (%v), want %q", stderr, err, "Cache store `database` cleared.\n")
 	}
-	if has, _ := cache.Named(ctx, "database").Has(ctx, "report"); has {
+	if has, _ := cache.Use("database").Has(ctx, "report"); has {
 		t.Error("cache:clear database kept the database store's value")
 	}
 	if has, _ := cache.Has(ctx, "greeting"); !has {
@@ -67,7 +62,7 @@ func TestCacheClearEmptiesTheStoreItIsGiven(t *testing.T) {
 func TestCachePruneDeletesExpiredRows(t *testing.T) {
 	app := databaseCacheApplication(t)
 	ctx := app.Context(t.Context())
-	store := cache.Named(ctx, "database")
+	store := cache.Use("database")
 	if err := store.Put(ctx, "stale", "old", time.Minute); err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ import (
 // from the Features carried by ctx. All methods are safe for concurrent use.
 type Features struct {
 	shared *shared
-	memo   *memo
+	memo   memo
 }
 
 // shared is what every Features of one application shares.
@@ -58,7 +58,7 @@ func New(store Store, flags ...Definition) (*Features, error) {
 	}
 	slices.SortFunc(s.defined, func(a, b Definition) int { return cmp.Compare(a.Name(), b.Name()) })
 
-	return &Features{shared: s, memo: newMemo()}, errors.Join(errs...)
+	return &Features{shared: s}, errors.Join(errs...)
 }
 
 // Fresh returns a [Features] instance that shares f's store, flag definitions,
@@ -66,7 +66,7 @@ func New(store Store, flags ...Definition) (*Features, error) {
 // attaches a fresh instance to every request, job attempt, command, and test
 // context.
 func (f *Features) Fresh() *Features {
-	return &Features{shared: f.shared, memo: newMemo()}
+	return &Features{shared: f.shared}
 }
 
 // Store returns the underlying [Store] that persists feature values.
@@ -319,7 +319,6 @@ func (s Scoped[S]) Active[V any](ctx context.Context, flag *Flag[S, V]) (bool, e
 	return active(flag.value(ctx, owned(ctx, "feature.Scoped.Active", flag), s.scope))
 }
 
-// active reports whether a feature's value is active.
 func active[V any](value V, err error) (bool, error) {
 	return err == nil && !isZero(value), err
 }
@@ -394,42 +393,37 @@ func (s Scoped[S]) All(ctx context.Context) (map[string]any, error) {
 
 func all[S Scope](ctx context.Context, f *Features, scope S) (map[string]any, error) {
 	values := map[string]any{}
-	type missing struct {
-		flag Definition
-		key  string
-	}
-	var wanted []missing
-	var names, keys []string
+	var wanted []Definition
+	var names []string
+	var key string
 	for _, flag := range f.shared.defined {
 		if flag.scope() != reflect.TypeFor[S]() {
 			continue
 		}
-		value, key, decided := flag.lookupAny(ctx, f, scope)
+		value, k, decided := flag.lookupAny(ctx, f, scope)
 		if decided {
 			values[flag.Name()] = shown(value)
 			continue
 		}
-		wanted = append(wanted, missing{flag, key})
+		wanted = append(wanted, flag)
 		names = append(names, flag.Name())
-		if !slices.Contains(keys, key) {
-			keys = append(keys, key)
-		}
+		key = k
 	}
 	if len(wanted) == 0 {
 		return values, nil
 	}
 
-	stored, err := f.shared.store.Get(ctx, names, keys)
+	stored, err := f.shared.store.Get(ctx, names, []string{key})
 	if err != nil {
 		return nil, err
 	}
-	for _, m := range wanted {
-		raw, found := stored[Pair{Feature: m.flag.Name(), Scope: m.key}]
-		value, err := m.flag.settleAny(ctx, f, scope, m.key, raw, found)
+	for _, flag := range wanted {
+		raw, found := stored[Pair{Feature: flag.Name(), Scope: key}]
+		value, err := flag.settleAny(ctx, f, scope, key, raw, found)
 		if err != nil {
 			return nil, err
 		}
-		values[m.flag.Name()] = shown(value)
+		values[flag.Name()] = shown(value)
 	}
 
 	return values, nil
@@ -551,10 +545,6 @@ type memo struct {
 	values map[Pair]any
 }
 
-func newMemo() *memo {
-	return &memo{values: map[Pair]any{}}
-}
-
 func (m *memo) get[V any](feature, scope string) (V, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -569,7 +559,9 @@ func (m *memo) get[V any](feature, scope string) (V, bool) {
 func (m *memo) publish[V any](feature, scope string, value V) V {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if earlier, ok := m.values[Pair{feature, scope}]; ok {
+	if m.values == nil {
+		m.values = map[Pair]any{}
+	} else if earlier, ok := m.values[Pair{feature, scope}]; ok {
 		typed, _ := earlier.(V)
 		return typed
 	}
@@ -581,6 +573,9 @@ func (m *memo) publish[V any](feature, scope string, value V) V {
 func (m *memo) put(feature, scope string, value any) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.values == nil {
+		m.values = map[Pair]any{}
+	}
 	m.values[Pair{feature, scope}] = value
 }
 

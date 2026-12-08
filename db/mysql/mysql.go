@@ -55,15 +55,18 @@ func (driver) Open(cfg db.Config) (*sql.DB, db.Dialect, error) {
 		params[key] = values
 	}
 
+	addr := u.Host
+	if u.Port() == "" {
+		addr = net.JoinHostPort(u.Hostname(), "3306")
+	}
+
 	// The URL's query holds the driver's options. Parsing them from a DSN
-	// without an address keeps the credentials out of the DSN parser.
-	config, err := driverpkg.ParseDSN("/?" + params.Encode())
+	// with only the address keeps the credentials out of the DSN parser.
+	// The address has to be there, or tls=true checks the certificate
+	// against 127.0.0.1.
+	config, err := driverpkg.ParseDSN("tcp(" + addr + ")/?" + params.Encode())
 	if err != nil {
 		return nil, 0, fmt.Errorf("db: the MySQL URL's options aren't valid: %w", err)
-	}
-	config.Net, config.Addr = "tcp", u.Host
-	if u.Port() == "" {
-		config.Addr = net.JoinHostPort(u.Hostname(), "3306")
 	}
 	config.DBName = strings.TrimPrefix(u.Path, "/")
 	if u.User != nil {

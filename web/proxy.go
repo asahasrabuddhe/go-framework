@@ -17,10 +17,10 @@ type Proxies struct {
 }
 
 // ParseProxies parses IP addresses and CIDR networks (such as "10.0.0.0/8")
-// into a [Proxies] trust list. Passing "*" trusts every proxy, which is
-// appropriate only when your application sits exclusively behind a trusted
-// load balancer. It returns an error if any entry is not a valid IP address,
-// CIDR prefix, or "*".
+// into a [Proxies] trust list. Passing "*" trusts whichever proxy calls the
+// application, for when you don't know your load balancer's address. It
+// returns an error if any entry is not a valid IP address, CIDR prefix, or
+// "*".
 func ParseProxies(proxies ...string) (Proxies, error) {
 	var trusted Proxies
 	for _, proxy := range proxies {
@@ -77,10 +77,10 @@ func (p Proxies) apply(hr *http.Request) (ip string, secure bool) {
 
 	if !isAddress || !p.trusts(peer) {
 		for _, name := range forwardedHeaders {
-			hr.Header.Del(name)
+			delete(hr.Header, name)
 		}
 	} else {
-		if client, ok := p.client(hr.Header.Values("X-Forwarded-For")); ok {
+		if client, ok := p.client(hr.Header.Values("X-Forwarded-For"), peer); ok {
 			ip = client.String()
 		}
 		if scheme := firstForwarded(hr.Header, "X-Forwarded-Proto"); strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https") {
@@ -101,8 +101,10 @@ func (p Proxies) apply(hr *http.Request) (ip string, secure bool) {
 }
 
 // client returns the visitor's address from the X-Forwarded-For chain: the
-// last address that isn't a trusted proxy, or the first when all are.
-func (p Proxies) client(values []string) (netip.Addr, bool) {
+// last address that isn't a trusted proxy, or the first when all are. With
+// "*", only the calling proxy is trusted: the addresses before it may be
+// whatever the visitor sent.
+func (p Proxies) client(values []string, peer netip.Addr) (netip.Addr, bool) {
 	var chain []netip.Addr
 	for _, value := range values {
 		for entry := range strings.SplitSeq(value, ",") {
@@ -116,7 +118,11 @@ func (p Proxies) client(values []string) (netip.Addr, bool) {
 	}
 
 	for i := len(chain) - 1; i >= 0; i-- {
-		if !p.trusts(chain[i]) {
+		proxy := p.trusts(chain[i])
+		if p.all {
+			proxy = chain[i] == peer
+		}
+		if !proxy {
 			return chain[i], true
 		}
 	}
@@ -176,15 +182,7 @@ func isValidHost(value string) bool {
 		return true
 	}
 
-	digits := strings.TrimPrefix(port, ":")
-	if !strings.HasPrefix(port, ":") || len(digits) < 1 || len(digits) > 5 {
-		return false
-	}
-	for _, char := range []byte(digits) {
-		if char < '0' || char > '9' {
-			return false
-		}
-	}
+	digits, colon := strings.CutPrefix(port, ":")
 
-	return true
+	return colon && len(digits) >= 1 && len(digits) <= 5 && strings.Trim(digits, "0123456789") == ""
 }

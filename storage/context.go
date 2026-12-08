@@ -6,6 +6,7 @@ import (
 	"iter"
 	"time"
 
+	"go.laravel.com/config"
 	"go.laravel.com/internal/scope"
 )
 
@@ -120,6 +121,19 @@ func LastModified(ctx context.Context, path string) (time.Time, error) {
 // an application scope.
 func MimeType(ctx context.Context, path string) (string, error) {
 	return from(ctx, "storage.MimeType").MimeType(ctx, path)
+}
+
+// Stat returns the size, content type, and last modification time of path on
+// the default disk of the application in ctx, as [Disk.Stat] does. It panics
+// if ctx does not carry an application scope.
+func Stat(ctx context.Context, path string) (Metadata, error) {
+	return from(ctx, "storage.Stat").Stat(ctx, path)
+}
+
+// Build creates an on-demand [*Disk] from disk using the application in ctx,
+// as [Disk.Build] does. It panics if ctx does not carry an application scope.
+func Build(ctx context.Context, disk config.Disk) (*Disk, error) {
+	return from(ctx, "storage.Build").Build(disk)
 }
 
 // Files lists the files directly inside directory on the default disk of the

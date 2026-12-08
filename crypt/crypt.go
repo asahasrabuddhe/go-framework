@@ -41,7 +41,9 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash"
 	"strings"
+	"sync"
 
 	"go.laravel.com/internal/scope"
 )
@@ -147,6 +149,10 @@ type Encrypter struct {
 	// blocks are the AES ciphers of keys, which are safe for concurrent
 	// use, so each key's schedule is expanded once.
 	blocks []cipher.Block
+	// aeads are the GCM ciphers of keys when cipher is an AEAD mode.
+	aeads []cipher.AEAD
+	// macPools pool HMAC-SHA256 hashers per key for CBC mode.
+	macPools []sync.Pool
 }
 
 // New returns an [Encrypter] configured with cipher, current key, and optional
@@ -173,7 +179,29 @@ func New(key string, cipher Cipher, previous ...string) (*Encrypter, error) {
 		keys = append(keys, k)
 	}
 
-	return &Encrypter{keys: keys, cipher: cipher, blocks: newBlocks(keys)}, nil
+	return newEncrypter(keys, cipher), nil
+}
+
+func newEncrypter(keys [][]byte, c Cipher) *Encrypter {
+	e := &Encrypter{keys: keys, cipher: c}
+	if c.aead() {
+		e.aeads = make([]cipher.AEAD, len(keys))
+	} else {
+		e.blocks = make([]cipher.Block, len(keys))
+		e.macPools = make([]sync.Pool, len(keys))
+	}
+	for i, k := range keys {
+		// parseKey already verified that k is a valid AES key size.
+		block, _ := aes.NewCipher(k)
+		if c.aead() {
+			e.aeads[i], _ = cipher.NewGCM(block)
+		} else {
+			e.blocks[i] = block
+			e.macPools[i].New = func() any { return hmac.New(sha256.New, k) }
+		}
+	}
+
+	return e
 }
 
 func parseKey(key string, cipher Cipher) ([]byte, error) {
@@ -325,8 +353,6 @@ func From(ctx context.Context) (*Encrypter, error) {
 	return encrypter(ctx, "crypt.From")
 }
 
-// encrypter returns the encrypter of the application that ctx carries.
-// function names the exported function that needed it, for the panic.
 func encrypter(ctx context.Context, function string) (*Encrypter, error) {
 	return scope.Get[interface{ Encrypter() (*Encrypter, error) }](ctx, function).Encrypter()
 }
@@ -340,43 +366,85 @@ type payload struct {
 	Tag   string `json:"tag"`
 }
 
+// mac writes the HMAC-SHA256 of iv and value under key i into dst.
+func (e *Encrypter) mac(i int, iv, value []byte, dst *[sha256.Size]byte) []byte {
+	h := e.macPools[i].Get().(hash.Hash)
+	h.Reset()
+	h.Write(iv)
+	h.Write(value)
+	sum := h.Sum(dst[:0])
+	e.macPools[i].Put(h)
+
+	return sum
+}
+
 func (e *Encrypter) encrypt(plaintext []byte) string {
-	iv := make([]byte, e.cipher.ivSize())
+	var ivBuf [aes.BlockSize]byte
+	iv := ivBuf[:e.cipher.ivSize()]
 	rand.Read(iv)
 
-	p := payload{IV: base64.StdEncoding.EncodeToString(iv)}
+	var ivB64Buf [24]byte
+	ivB64Len := base64.StdEncoding.EncodedLen(len(iv))
+	base64.StdEncoding.Encode(ivB64Buf[:ivB64Len], iv)
+	ivB64 := ivB64Buf[:ivB64Len]
+
+	var padStack [256]byte
+	var valB64Stack [384]byte
+	var valB64 []byte
+	var macHexBuf [sha256.Size * 2]byte
+	var macHex []byte
+	var tagB64Buf [24]byte
+	var tagB64 []byte
+
 	if e.cipher.aead() {
-		sealed := newGCM(e.blocks[0]).Seal(nil, iv, plaintext, nil)
+		sealed := e.aeads[0].Seal(buffer(padStack[:], len(plaintext)+gcmTagSize)[:0], iv, plaintext, nil)
 		tagAt := len(sealed) - gcmTagSize
-		p.Value = base64.StdEncoding.EncodeToString(sealed[:tagAt])
-		p.Tag = base64.StdEncoding.EncodeToString(sealed[tagAt:])
+		valB64 = buffer(valB64Stack[:], base64.StdEncoding.EncodedLen(tagAt))
+		base64.StdEncoding.Encode(valB64, sealed[:tagAt])
+		tagLen := base64.StdEncoding.EncodedLen(gcmTagSize)
+		base64.StdEncoding.Encode(tagB64Buf[:tagLen], sealed[tagAt:])
+		tagB64 = tagB64Buf[:tagLen]
 	} else {
-		padded := pad(plaintext)
+		n := aes.BlockSize - len(plaintext)%aes.BlockSize
+		padded := buffer(padStack[:], len(plaintext)+n)
+		copy(padded, plaintext)
+		for i := len(plaintext); i < len(padded); i++ {
+			padded[i] = byte(n)
+		}
 		cipher.NewCBCEncrypter(e.blocks[0], iv).CryptBlocks(padded, padded)
-		p.Value = base64.StdEncoding.EncodeToString(padded)
-		p.MAC = hex.EncodeToString(mac(e.keys[0], p.IV, p.Value))
+		valB64 = buffer(valB64Stack[:], base64.StdEncoding.EncodedLen(len(padded)))
+		base64.StdEncoding.Encode(valB64, padded)
+		var sum [sha256.Size]byte
+		hex.Encode(macHexBuf[:], e.mac(0, ivB64, valB64, &sum))
+		macHex = macHexBuf[:]
 	}
 
-	encoded, _ := json.Marshal(p)
+	// Exact wire format of payload{IV, Value, MAC, Tag}:
+	// {"iv":"...","value":"...","mac":"...","tag":"..."}
+	jsonLen := 35 + len(ivB64) + len(valB64) + len(macHex) + len(tagB64)
+	var jsonStack [512]byte
+	buf := buffer(jsonStack[:], jsonLen)[:0]
+	buf = append(buf, `{"iv":"`...)
+	buf = append(buf, ivB64...)
+	buf = append(buf, `","value":"`...)
+	buf = append(buf, valB64...)
+	buf = append(buf, `","mac":"`...)
+	buf = append(buf, macHex...)
+	buf = append(buf, `","tag":"`...)
+	buf = append(buf, tagB64...)
+	buf = append(buf, `"}`...)
 
-	return base64.StdEncoding.EncodeToString(encoded)
+	return base64.StdEncoding.EncodeToString(buf)
 }
 
-// newBlocks returns the AES cipher of each key, which parseKey checked is an
-// AES key size, so creating them can't fail.
-func newBlocks(keys [][]byte) []cipher.Block {
-	blocks := make([]cipher.Block, len(keys))
-	for i, key := range keys {
-		blocks[i], _ = aes.NewCipher(key)
+// buffer returns the first n bytes of stack, or a new slice when stack is too
+// small.
+func buffer(stack []byte, n int) []byte {
+	if n <= len(stack) {
+		return stack[:n]
 	}
 
-	return blocks
-}
-
-func newGCM(block cipher.Block) cipher.AEAD {
-	gcm, _ := cipher.NewGCM(block)
-
-	return gcm
+	return make([]byte, n)
 }
 
 // decrypt returns the plaintext, and whether a previous key decrypted it.
@@ -410,13 +478,18 @@ func (e *Encrypter) decryptCBC(p payload, iv, ciphertext, tag []byte) ([]byte, b
 		return nil, false, ErrDecrypt
 	}
 
-	want, err := hex.DecodeString(p.MAC)
-	if err != nil {
+	var want [sha256.Size]byte
+	if len(p.MAC) != hex.EncodedLen(len(want)) {
+		return nil, false, ErrInvalidMAC
+	}
+	if _, err := hex.Decode(want[:], []byte(p.MAC)); err != nil {
 		return nil, false, ErrInvalidMAC
 	}
 
-	for i, key := range e.keys {
-		if !hmac.Equal(mac(key, p.IV, p.Value), want) {
+	iv64, value64 := []byte(p.IV), []byte(p.Value)
+	var sum [sha256.Size]byte
+	for i := range e.keys {
+		if !hmac.Equal(e.mac(i, iv64, value64, &sum), want[:]) {
 			continue
 		}
 		if len(ciphertext) == 0 || len(ciphertext)%aes.BlockSize != 0 {
@@ -439,33 +512,13 @@ func (e *Encrypter) decryptGCM(iv, ciphertext, tag []byte) ([]byte, bool, error)
 	}
 
 	sealed := append(ciphertext, tag...)
-	for i, block := range e.blocks {
-		if plaintext, err := newGCM(block).Open(nil, iv, sealed, nil); err == nil {
+	for i, aead := range e.aeads {
+		if plaintext, err := aead.Open(nil, iv, sealed, nil); err == nil {
 			return plaintext, i > 0, nil
 		}
 	}
 
 	return nil, false, ErrDecrypt
-}
-
-// mac returns the MAC of a CBC payload's base64 IV and ciphertext.
-func mac(key []byte, iv, value string) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write([]byte(iv))
-	h.Write([]byte(value))
-
-	return h.Sum(nil)
-}
-
-func pad(plaintext []byte) []byte {
-	n := aes.BlockSize - len(plaintext)%aes.BlockSize
-	padded := make([]byte, len(plaintext)+n)
-	copy(padded, plaintext)
-	for i := len(plaintext); i < len(padded); i++ {
-		padded[i] = byte(n)
-	}
-
-	return padded
 }
 
 func unpad(plaintext []byte) ([]byte, error) {

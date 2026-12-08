@@ -16,6 +16,10 @@ type loading struct {
 	aggregates []aggregateLoad
 }
 
+func (l loading) empty() bool {
+	return len(l.loads) == 0 && len(l.aggregates) == 0
+}
+
 // A load is a relationship to load, by a dotted path such as
 // comments.user, and the clauses for the last relationship's models.
 type load struct {
@@ -180,7 +184,6 @@ func (s *schema) loadMissing(ctx context.Context, models []reflect.Value, loads 
 	return nil
 }
 
-// loadAll loads the builder's relationships and counts into models.
 func (b *Builder[T]) loadAll(ctx context.Context, models []T) error {
 	return b.load(ctx, elems(reflect.ValueOf(models)))
 }
@@ -266,8 +269,7 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 
 	// Each row holds a related model and laravel_parent, the key that
 	// matches it with its parents.
-	parentField := reflect.StructField{Name: "LaravelParent", Type: reflect.TypeFor[any](), Tag: `db:"laravel_parent"`}
-	rows := reflect.New(reflect.SliceOf(related.rowType(r.related, parentField))).Elem()
+	rows := reflect.New(related.cachedParentRowSliceType()).Elem()
 	nested := loading{loads: g.nested}
 	if keys := keysOf(models, local); len(keys) > 0 {
 		q := r.rows(s, related, keys).
@@ -284,17 +286,21 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 		}
 	}
 
-	found := make([]reflect.Value, rows.Len())
-	matches := map[string][]reflect.Value{}
+	nRows := rows.Len()
+	found := make([]reflect.Value, nRows)
+	matches := make(map[string][]reflect.Value, min(nRows, len(models)))
 	for i := range found {
-		found[i] = related.fromRow(rows.Index(i))
-		parent := keyString(rows.Index(i).FieldByName("LaravelParent").Interface())
+		row := rows.Index(i)
+		found[i] = related.fromRow(row)
+		parent := keyString(row.Field(related.extraField).Interface())
 		matches[parent] = append(matches[parent], found[i])
 	}
 	// The related models get their own relationships before they're copied
 	// into their parents, so each relationship is one query.
-	if err := related.load(ctx, found, nested); err != nil {
-		return err
+	if !nested.empty() {
+		if err := related.load(ctx, found, nested); err != nil {
+			return err
+		}
 	}
 
 	for _, m := range models {
@@ -310,9 +316,9 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 				target.Set(matched[0].Addr())
 			}
 		default:
-			list := reflect.MakeSlice(r.typ, 0, len(matched))
-			for _, match := range matched {
-				list = reflect.Append(list, match)
+			list := reflect.MakeSlice(r.typ, len(matched), len(matched))
+			for j, match := range matched {
+				list.Index(j).Set(match)
 			}
 			target.Set(list)
 		}
@@ -323,12 +329,16 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 
 // keysOf returns the distinct non-null values of f in models.
 func keysOf(models []reflect.Value, f field) []any {
-	seen := map[string]bool{}
-	var keys []any
+	seen := make(map[string]struct{}, len(models))
+	keys := make([]any, 0, len(models))
 	for _, m := range models {
 		key, ok := keyValue(f.Value(m))
-		if ok && !seen[keyString(key)] {
-			seen[keyString(key)] = true
+		if !ok {
+			continue
+		}
+		ks := keyString(key)
+		if _, dup := seen[ks]; !dup {
+			seen[ks] = struct{}{}
 			keys = append(keys, key)
 		}
 	}

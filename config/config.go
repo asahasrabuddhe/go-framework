@@ -247,7 +247,7 @@ const (
 	SecureNever
 )
 
-// Inertia holds server-side rendering settings for Inertia responses.
+// Inertia holds server-side rendering and DevTools settings for Inertia responses.
 type Inertia struct {
 	// SSR enables server-side rendering for Inertia pages, read from
 	// INERTIA_SSR.
@@ -255,6 +255,9 @@ type Inertia struct {
 	// SSRURL is the address of the Inertia SSR server without a trailing slash,
 	// read from INERTIA_SSR_URL.
 	SSRURL string
+	// DevTools enables recording on loopback requests in the local environment,
+	// read from INERTIA_DEVTOOLS_ENABLED.
+	DevTools bool
 }
 
 // From returns the [Config] for the application attached to ctx, such as a
@@ -324,8 +327,9 @@ func FromEnv(env *Env) *Config {
 		},
 		Log: logFromEnv(env),
 		Inertia: Inertia{
-			SSR:    env.Bool("INERTIA_SSR", false),
-			SSRURL: strings.TrimRight(env.String("INERTIA_SSR_URL", "http://127.0.0.1:13714"), "/"),
+			SSR:      env.Bool("INERTIA_SSR", false),
+			SSRURL:   strings.TrimRight(env.String("INERTIA_SSR_URL", "http://127.0.0.1:13714"), "/"),
+			DevTools: env.Bool("INERTIA_DEVTOOLS_ENABLED", false),
 		},
 		Features: featuresFromEnv(env),
 
@@ -356,8 +360,8 @@ func serverFromEnv(env *Env, cloud bool) Server {
 		host = "::"
 		// PORT is Cloud's to set, not the application's, so an invalid one
 		// keeps the default instead of stopping the application.
-		if cloud, err := parsePort(env.String("PORT", "")); err == nil {
-			port = cloud
+		if cloudPort, err := parsePort(env.String("PORT", "")); err == nil {
+			port = cloudPort
 		}
 	}
 

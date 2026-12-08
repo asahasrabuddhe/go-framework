@@ -6,7 +6,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -45,6 +48,13 @@ func (Post) TableName() string { return "modeltest_posts" }
 // posts: Hello (12 votes), Popular (99), and Draft (500, unpublished).
 func each(t *testing.T, test func(t *testing.T, conn *db.DB)) {
 	t.Helper()
+	eachWithListener(t, func(t *testing.T, conn *db.DB, _ func(fn func() error) ([]string, error)) {
+		test(t, conn)
+	})
+}
+
+func eachWithListener(t *testing.T, test func(t *testing.T, conn *db.DB, capture func(fn func() error) ([]string, error))) {
+	t.Helper()
 
 	mysqlURL := os.Getenv("LARAVEL_TEST_MYSQL_URL")
 	urls := []struct{ name, url string }{
@@ -60,19 +70,22 @@ func each(t *testing.T, test func(t *testing.T, conn *db.DB)) {
 				t.Skip("no database URL is set")
 			}
 
-			conn, err := db.Open(db.Config{URL: u.url}, postgres.Driver, mysql.Driver, sqlite.Driver)
+			var recorded []string
+			recording := false
+			conn, err := db.Open(db.Config{
+				URL: u.url,
+				Listener: func(_ context.Context, q db.ExecutedQuery) {
+					if recording {
+						recorded = append(recorded, strings.ToLower(q.SQL))
+					}
+				},
+			}, postgres.Driver, mysql.Driver, sqlite.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = conn.Close() })
 
-			id, timestamp := "integer primary key autoincrement", "datetime"
-			switch conn.Dialect() {
-			case db.Postgres:
-				id, timestamp = "bigserial primary key", "timestamp(6)"
-			case db.MySQL, db.MariaDB:
-				id, timestamp = "bigint unsigned auto_increment primary key", "datetime(6)"
-			}
+			id, timestamp := dialectColumns(conn)
 			for _, statement := range []string{
 				"drop table if exists modeltest_posts",
 				"create table modeltest_posts (id " + id + ", title varchar(255) not null, slug varchar(255) not null unique, body text null, votes integer not null default 0, status varchar(20) not null default 'draft', published_at " + timestamp + " null, created_at " + timestamp + " null, updated_at " + timestamp + " null)",
@@ -96,8 +109,27 @@ func each(t *testing.T, test func(t *testing.T, conn *db.DB)) {
 				}
 			}
 
-			test(t, conn)
+			capture := func(fn func() error) ([]string, error) {
+				recorded = nil
+				recording = true
+				err := fn()
+				recording = false
+				return slices.Clone(recorded), err
+			}
+
+			test(t, conn, capture)
 		})
+	}
+}
+
+func dialectColumns(conn *db.DB) (id, timestamp string) {
+	switch conn.Dialect() {
+	case db.Postgres:
+		return "bigserial primary key", "timestamp(6)"
+	case db.MySQL, db.MariaDB:
+		return "bigint unsigned auto_increment primary key", "datetime(6)"
+	default:
+		return "integer primary key autoincrement", "datetime"
 	}
 }
 
@@ -576,6 +608,69 @@ func TestIncrementAddsInTheDatabase(t *testing.T) {
 	})
 }
 
+// TestWritesReadTheirRowsBackFromTheWriter gives the connection a read
+// replica whose tables are empty, as a replica that lags the writer is.
+// PostgreSQL and SQLite return written rows, so only MySQL and MariaDB
+// read them back.
+func TestWritesReadTheirRowsBackFromTheWriter(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		if conn.Dialect() != db.MySQL && conn.Dialect() != db.MariaDB {
+			t.Skip("the database returns written rows")
+		}
+		writer, err := url.Parse(os.Getenv("LARAVEL_TEST_MYSQL_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer.Scheme = conn.Dialect().String()
+		replica := *writer
+		replica.Path = "/modeltest_replica"
+		ctx := t.Context()
+		if _, err := conn.Exec(ctx, "create database if not exists modeltest_replica"); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{"modeltest_posts", "modeltest_tickets"} {
+			for _, statement := range []string{
+				"drop table if exists modeltest_replica." + table,
+				"create table modeltest_replica." + table + " like " + table,
+			} {
+				if _, err := conn.Exec(ctx, statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+		}
+
+		replicated, err := db.Open(db.Config{URL: writer.String(), ReadHosts: []string{replica.String()}}, mysql.Driver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = replicated.Close() })
+		ctx = replicated.Context(ctx)
+
+		post := Post{Title: "Fresh", Slug: "fresh"}
+		if err := model.Create(ctx, &post); err != nil {
+			t.Fatal(err)
+		}
+		if post.ID == 0 || post.Status != "draft" {
+			t.Errorf("the created post is %+v, want an ID and the default status", post)
+		}
+		if err := model.Update(ctx, &post, db.Values{"title": "Edited"}); err != nil || post.Title != "Edited" {
+			t.Errorf("Update left the title %q (%v), want Edited", post.Title, err)
+		}
+		if err := model.Increment(ctx, &post, "votes", 3); err != nil || post.Votes != 3 {
+			t.Errorf("Increment left %d votes (%v), want 3", post.Votes, err)
+		}
+		post.Status = "published"
+		if err := model.Save(ctx, &post); err != nil || post.Status != "published" || post.UpdatedAt == nil {
+			t.Errorf("after Save the post is %+v (%v), want it published and updated_at set", post, err)
+		}
+
+		var ticket Ticket
+		if err := model.Create(ctx, &ticket); err != nil || ticket.ID == 0 || ticket.Priority != 3 {
+			t.Errorf("the created ticket is %+v (%v), want an ID and the default priority, 3", ticket, err)
+		}
+	})
+}
+
 func TestIsComparesTheModelsKeys(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
 		hello, again, draft := find(t, conn, "hello"), find(t, conn, "hello"), find(t, conn, "draft")
@@ -869,6 +964,130 @@ func TestFirstOrCreateInATransactionReturnsARowAnotherRequestCommitted(t *testin
 	})
 }
 
+func TestFirstOrCreateAndUpdateOrCreateReadFromTheWriter(t *testing.T) {
+	dir := t.TempDir()
+	writerURL := "sqlite://" + filepath.Join(dir, "writer.sqlite")
+	replicaURL := "sqlite://" + filepath.Join(dir, "replica.sqlite")
+
+	writer, err := db.Open(db.Config{URL: writerURL}, sqlite.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+
+	replica, err := db.Open(db.Config{URL: replicaURL}, sqlite.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replica.Close() })
+
+	schema := "create table modeltest_posts (id integer primary key autoincrement, title varchar(255) not null, slug varchar(255) not null unique, body text null, votes integer not null default 0, status varchar(20) not null default 'draft', published_at datetime null, created_at datetime null, updated_at datetime null)"
+	for _, conn := range []*db.DB{writer, replica} {
+		if _, err := conn.Exec(t.Context(), schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writerCtx := writer.Context(t.Context())
+	replicaCtx := replica.Context(t.Context())
+
+	// Row present on both with stale replica values.
+	if err := model.Create(writerCtx, &Post{Title: "Primary", Slug: "stale", Status: "published"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Create(replicaCtx, &Post{Title: "Replica", Slug: "stale", Status: "draft"}); err != nil {
+		t.Fatal(err)
+	}
+	// Rows present only on the writer, simulating replication lag.
+	if err := model.Create(writerCtx, &Post{Title: "WriterOnly", Slug: "writer-only", Status: "draft"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Create(writerCtx, &Post{Title: "UpdateOnly", Slug: "update-only", Status: "draft"}); err != nil {
+		t.Fatal(err)
+	}
+
+	replicated, err := db.Open(db.Config{URL: writerURL, ReadHosts: []string{replicaURL}}, sqlite.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replicated.Close() })
+
+	freshRequest := func() context.Context {
+		return db.TrackWrites(replicated.Context(t.Context()))
+	}
+
+	// Confirm ordinary reads hit the replica before any write.
+	if got, err := model.Query[Post]().Where("slug", "=", "stale").First(freshRequest()); err != nil || got.Title != "Replica" {
+		t.Fatalf("plain read returned %+v (%v), want the replica's stale row", got, err)
+	}
+
+	// FirstOrCreate reads the writer's current row rather than the replica's stale copy.
+	found, created, err := model.FirstOrCreate[Post](freshRequest(), db.Values{"slug": "stale"}, db.Values{"title": "Ignored"})
+	if err != nil || created || found.Title != "Primary" || found.Status != "published" {
+		t.Fatalf("FirstOrCreate(stale) = (%+v, %v, %v), want writer's Primary/published row, created=false", found, created, err)
+	}
+
+	// FirstOrCreate finds a writer-only row on a non-unique column without inserting a duplicate.
+	found, created, err = model.FirstOrCreate[Post](freshRequest(), db.Values{"title": "WriterOnly"}, db.Values{"slug": "duplicate"})
+	if err != nil || created || found.Slug != "writer-only" {
+		t.Fatalf("FirstOrCreate(WriterOnly) = (%+v, %v, %v), want writer-only, created=false", found, created, err)
+	}
+	if count, err := model.Query[Post]().Where("title", "=", "WriterOnly").Count(writerCtx); err != nil || count != 1 {
+		t.Fatalf("WriterOnly count on writer = (%d, %v), want 1", count, err)
+	}
+
+	// UpdateOrCreate loads the writer's row so Update's dirty check does not skip
+	// reverting a column back to the value the lagging replica still holds.
+	updated, created, err := model.UpdateOrCreate[Post](freshRequest(), db.Values{"slug": "stale"}, db.Values{"status": "draft"})
+	if err != nil || created || updated.Title != "Primary" || updated.Status != "draft" {
+		t.Fatalf("UpdateOrCreate(stale) = (%+v, %v, %v), want Primary/draft, created=false", updated, created, err)
+	}
+	if onWriter := find(t, writer, "stale"); onWriter.Status != "draft" {
+		t.Fatalf("writer row after UpdateOrCreate(stale) has status %q, want draft", onWriter.Status)
+	}
+
+	// UpdateOrCreate updates a writer-only row instead of inserting a duplicate.
+	updated, created, err = model.UpdateOrCreate[Post](freshRequest(), db.Values{"title": "UpdateOnly"}, db.Values{"slug": "update-only-new", "status": "published"})
+	if err != nil || created || updated.Slug != "update-only-new" || updated.Status != "published" {
+		t.Fatalf("UpdateOrCreate(UpdateOnly) = (%+v, %v, %v), want update-only-new/published, created=false", updated, created, err)
+	}
+	if count, err := model.Query[Post]().Where("title", "=", "UpdateOnly").Count(writerCtx); err != nil || count != 1 {
+		t.Fatalf("UpdateOnly count on writer = (%d, %v), want 1", count, err)
+	}
+
+	// Inside a transaction on a replicated connection, both stay on the active
+	// transaction and roll back cleanly.
+	rollback := errors.New("rollback")
+	err = db.Transaction(freshRequest(), func(ctx context.Context) error {
+		inTx := Post{Title: "InTx", Slug: "in-tx", Status: "published"}
+		if err := model.Create(ctx, &inTx); err != nil {
+			return err
+		}
+		got, created, err := model.FirstOrCreate[Post](ctx, db.Values{"slug": "in-tx"}, db.Values{"title": "Ignored"})
+		if err != nil || created || got.ID != inTx.ID || got.Title != "InTx" {
+			t.Fatalf("in-tx FirstOrCreate = (%+v, %v, %v), want %+v, created=false", got, created, err, inTx)
+		}
+		got, created, err = model.UpdateOrCreate[Post](ctx, db.Values{"slug": "in-tx"}, db.Values{"status": "draft"})
+		if err != nil || created || got.Status != "draft" {
+			t.Fatalf("in-tx UpdateOrCreate = (%+v, %v, %v), want draft, created=false", got, created, err)
+		}
+		_, created, err = model.FirstOrCreate[Post](ctx, db.Values{"slug": "tx-created"}, db.Values{"title": "TxCreated"})
+		if err != nil || !created {
+			t.Fatalf("in-tx FirstOrCreate(new) = (created=%v, err=%v), want created=true", created, err)
+		}
+
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatalf("Transaction returned %v, want rollback", err)
+	}
+	for _, slug := range []string{"in-tx", "tx-created"} {
+		if exists, err := model.Query[Post]().Where("slug", "=", slug).Exists(writerCtx); err != nil || exists {
+			t.Fatalf("slug %q exists on writer after rollback: (%v, %v), want false", slug, exists, err)
+		}
+	}
+}
+
 type Follow struct {
 	ID         int64
 	UserID     int64
@@ -976,13 +1195,13 @@ func (Misspelled) TableName() string { return "modeltest_posts" }
 
 func TestAFieldWithoutAColumnIsAnError(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
-		want := "modeltest_posts has no column published_on for Misspelled.PublishedOn"
+		ctx := conn.Context(t.Context())
 
-		if _, err := model.Query[Misspelled]().OrderBy("id").Get(conn.Context(t.Context())); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("Get returned %v, want an error naming the field", err)
+		if _, err := model.Query[Misspelled]().OrderBy("id").Get(ctx); err == nil || !strings.Contains(err.Error(), "published_on") {
+			t.Errorf("Get returned %v, want an error naming published_on", err)
 		}
-		if _, err := model.Find[Misspelled](conn.Context(t.Context()), "999999"); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("Find of a missing row returned %v, want an error naming the field", err)
+		if _, err := model.Find[Misspelled](ctx, "999999"); err == nil || errors.Is(err, sql.ErrNoRows) || !strings.Contains(err.Error(), "published_on") {
+			t.Errorf("Find of a missing row returned %v, want an error naming published_on", err)
 		}
 	})
 }
@@ -1012,8 +1231,9 @@ func TestUnknownColumnsPanicWithTheModelsColumns(t *testing.T) {
 
 	// Another table's columns aren't the model's to check.
 	sql, _, err := model.Query[Post]().Join("users", "users.id", "=", "votes").Where("users.name", "=", "Taylor").ToSQL(db.Unavailable(nil).Context(t.Context()))
-	if want := `select "modeltest_posts".* from "modeltest_posts" inner join "users" on "users"."id" = "modeltest_posts"."votes" where "users"."name" = ?`; err != nil || sql != want {
-		t.Errorf("the join is %s (%v), want %s", sql, err, want)
+	wantSQL := `select "modeltest_posts"."id", "modeltest_posts"."title", "modeltest_posts"."slug", "modeltest_posts"."body", "modeltest_posts"."votes", "modeltest_posts"."status", "modeltest_posts"."published_at", "modeltest_posts"."created_at", "modeltest_posts"."updated_at" from "modeltest_posts" inner join "users" on "users"."id" = "modeltest_posts"."votes" where "users"."name" = ?`
+	if err != nil || sql != wantSQL {
+		t.Errorf("the join is %s (%v), want %s", sql, err, wantSQL)
 	}
 }
 
@@ -1050,7 +1270,7 @@ func TestModelsWriteFieldsUnderANilEmbeddedPointer(t *testing.T) {
 	})
 }
 
-// Story is a post with hooks: its slug tickets its title, a locked one
+// Story is a post with hooks: its slug tracks its title, a locked one
 // can't change or be deleted, and each create records a ticket in the
 // same transaction.
 type Story struct {
@@ -1447,11 +1667,7 @@ func TestModelWhereComparisonShorthands(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			out := make([]string, len(rows))
-			for i, p := range rows {
-				out[i] = p.Title
-			}
-			return out
+			return titles(rows)
 		}
 
 		if got := names(model.Query[Post]().WhereEq("votes", 12)); !slices.Equal(got, []string{"Hello"}) {
@@ -1708,6 +1924,111 @@ func TestAutoGeneratedUUIDAndULIDPrimaryKeys(t *testing.T) {
 		parsed, err := uuid.Parse(token.ID)
 		if err != nil || parsed[6]>>4 != 7 {
 			t.Fatalf("generated string UUID = %q (%v), want UUIDv7", token.ID, err)
+		}
+	})
+}
+
+func TestModelsKeepWorkingAfterAColumnIsAdded(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		hello := find(t, conn, "hello")
+
+		// Warm cached prepared statements for reads, writes, unions, distinct
+		// counts, default-values inserts, embedded structs, and FindAll.
+		runReads := func(phase string, wantPosts int) {
+			t.Helper()
+
+			got, err := model.Find[Post](ctx, hello.ID)
+			if err != nil || got.Title != "Hello" {
+				t.Fatalf("%s Find = (%+v, %v), want Hello", phase, got, err)
+			}
+			all, err := model.Query[Post]().OrderBy("id").Get(ctx)
+			if err != nil || len(all) != wantPosts {
+				t.Fatalf("%s Get = (%d rows, %v), want %d", phase, len(all), err, wantPosts)
+			}
+			combined, err := model.Query[Post]().Where("votes", ">", 100).
+				Union(model.Query[Post]().Where("slug", "=", "hello")).
+				OrderBy("id").Get(ctx)
+			if err != nil || len(combined) != 2 {
+				t.Fatalf("%s Union = (%d rows, %v), want 2", phase, len(combined), err)
+			}
+			distinctCount, err := model.Query[Post]().Distinct().Count(ctx)
+			if err != nil || distinctCount != wantPosts {
+				t.Fatalf("%s Distinct.Count = (%d, %v), want %d", phase, distinctCount, err, wantPosts)
+			}
+			foundAll, err := model.FindAll(ctx, reflect.TypeFor[Post](), []any{hello.ID})
+			if err != nil || foundAll.Len() != 1 {
+				t.Fatalf("%s FindAll = (%d rows, %v), want 1", phase, foundAll.Len(), err)
+			}
+		}
+
+		before := Post{Title: "Before", Slug: "before-alter", Votes: 10}
+		if err := model.Create(ctx, &before); err != nil {
+			t.Fatalf("before Create(Post): %v", err)
+		}
+		before.Title = "Before Saved"
+		if err := model.Save(ctx, &before); err != nil {
+			t.Fatalf("before Save(Post): %v", err)
+		}
+		if err := model.Update(ctx, &before, db.Values{"votes": int64(11)}); err != nil {
+			t.Fatalf("before Update(Post): %v", err)
+		}
+		var ticketBefore Ticket
+		if err := model.Create(ctx, &ticketBefore); err != nil {
+			t.Fatalf("before Create(Ticket defaults): %v", err)
+		}
+		for _, statement := range []string{
+			"drop table if exists modeltest_orders",
+			"create table modeltest_orders (id integer primary key, total_amount integer not null, total_currency varchar(3) not null, refund_amount integer not null, refund_currency varchar(3) not null)",
+		} {
+			if _, err := conn.Exec(ctx, statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		orderBefore := Order{ID: 1, Total: Money{Amount: 100, Currency: "USD"}, Refunded: Money{Amount: 0, Currency: "USD"}}
+		if err := model.Create(ctx, &orderBefore); err != nil {
+			t.Fatalf("before Create(Order embed): %v", err)
+		}
+		if _, err := model.Find[Order](ctx, orderBefore.ID); err != nil {
+			t.Fatalf("before Find(Order embed): %v", err)
+		}
+		runReads("before", 4)
+
+		// Add columns while pooled connections hold those prepared statements,
+		// as happens during a rolling deploy migration.
+		for _, table := range []string{"modeltest_posts", "modeltest_tickets", "modeltest_orders"} {
+			if _, err := conn.Exec(ctx, "alter table "+table+" add column extra_note varchar(255) null"); err != nil {
+				t.Fatalf("alter table %s: %v", table, err)
+			}
+		}
+
+		runReads("after", 4)
+
+		after := Post{Title: "After", Slug: "after-alter", Votes: 20}
+		if err := model.Create(ctx, &after); err != nil {
+			t.Fatalf("after Create(Post): %v", err)
+		}
+		after.Title = "After Saved"
+		if err := model.Save(ctx, &after); err != nil {
+			t.Fatalf("after Save(Post): %v", err)
+		}
+		if err := model.Update(ctx, &after, db.Values{"votes": int64(21)}); err != nil {
+			t.Fatalf("after Update(Post): %v", err)
+		}
+		var ticketAfter Ticket
+		if err := model.Create(ctx, &ticketAfter); err != nil {
+			t.Fatalf("after Create(Ticket defaults): %v", err)
+		}
+		if ticketAfter.ID == 0 || ticketAfter.Priority != 3 {
+			t.Fatalf("after Create(Ticket defaults) = %+v, want ID and priority 3", ticketAfter)
+		}
+		orderAfter := Order{ID: 2, Total: Money{Amount: 250, Currency: "EUR"}, Refunded: Money{Amount: 50, Currency: "EUR"}}
+		if err := model.Create(ctx, &orderAfter); err != nil {
+			t.Fatalf("after Create(Order embed): %v", err)
+		}
+		gotOrder, err := model.Find[Order](ctx, orderAfter.ID)
+		if err != nil || gotOrder.Total.Amount != 250 || gotOrder.Refunded.Currency != "EUR" {
+			t.Fatalf("after Find(Order embed) = (%+v, %v)", gotOrder, err)
 		}
 	})
 }

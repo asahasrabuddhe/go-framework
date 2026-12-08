@@ -16,7 +16,7 @@ import (
 //
 //	active := db.Table("users").Where("active", "=", true)
 //	total, err := active.Count(ctx)
-//	err = active.OrderBy("name").Limit(20).Get(ctx, &users)
+//	users, err := active.OrderBy("name").Limit(20).Get[User](ctx)
 //
 // [Query.Get] and [Query.First] scan rows into structs by matching each
 // exported field's snake-case name (or its `db:"..."` tag) to a column name.
@@ -44,13 +44,16 @@ type Query struct {
 	// with "" for a subquery.
 	joined []string
 	wheres []condition
+	// scope is the active Scope call's floor in wheres, or nil outside Scope.
+	scope *scopeFrame
 	// groups are the columns that GroupBy groups by.
 	groups  []string
 	havings []condition
 	orders  []order
-	// limit is the most rows to read, or nil for every row.
-	limit  *int
-	offset int
+	// limit is the most rows to read when hasLimit is true.
+	limit    int
+	hasLimit bool
+	offset   int
 	// limitPer is the column whose groups limit and offset count, or "" for
 	// every row together.
 	limitPer string
@@ -85,10 +88,7 @@ type selected struct {
 
 // named returns the select list item for column, as Select names it.
 func named(column string) selected {
-	return selected{column, func(conn *DB) (Expr, error) {
-		sql, err := conn.dialect.column(column)
-		return Expr{SQL: sql}, err
-	}}
+	return selected{name: column}
 }
 
 // unnamed returns the select list item for sql, which names no column.
@@ -100,7 +100,15 @@ func unnamed(sql fragment) selected {
 func fragments(columns []selected) []fragment {
 	out := make([]fragment, len(columns))
 	for i, column := range columns {
-		out[i] = column.sql
+		if column.sql != nil {
+			out[i] = column.sql
+		} else {
+			col := column.name
+			out[i] = func(conn *DB) (Expr, error) {
+				sql, err := conn.dialect.selected(col)
+				return Expr{SQL: sql}, err
+			}
+		}
 	}
 
 	return out
@@ -118,9 +126,22 @@ func quoted(identifier string) fragment {
 	return func(conn *DB) (Expr, error) { return Expr{SQL: conn.quote(identifier)}, nil }
 }
 
+type condKind uint8
+
+const (
+	condFragment condKind = iota
+	condCompare
+	condIn
+)
+
 type condition struct {
 	boolean string
+	kind    condKind
 	sql     fragment
+	column  string
+	op      string
+	value   any
+	values  []any
 }
 
 // An order sorts the rows by its SQL. For cursor pagination, column and
@@ -160,7 +181,7 @@ type Values map[string]any
 // On returns a copy of the query bound to conn instead of using the connection
 // carried by ctx. Use On when working with a standalone [*DB] from [Open]:
 //
-//	err := db.Table("users").On(conn).Get(ctx, &users)
+//	users, err := db.Table("users").On(conn).Get[User](ctx)
 func (q *Query) On(conn *DB) *Query {
 	c := q.clone()
 	c.db = conn
@@ -179,14 +200,14 @@ func (q *Query) conn(ctx context.Context) *DB {
 
 func (q *Query) clone() *Query {
 	c := *q
-	c.columns = slices.Clone(q.columns)
-	c.joins = slices.Clone(q.joins)
-	c.joined = slices.Clone(q.joined)
-	c.wheres = slices.Clone(q.wheres)
-	c.groups = slices.Clone(q.groups)
-	c.havings = slices.Clone(q.havings)
-	c.orders = slices.Clone(q.orders)
-	c.unions = slices.Clone(q.unions)
+	c.columns = q.columns[:len(q.columns):len(q.columns)]
+	c.joins = q.joins[:len(q.joins):len(q.joins)]
+	c.joined = q.joined[:len(q.joined):len(q.joined)]
+	c.wheres = q.wheres[:len(q.wheres):len(q.wheres)]
+	c.groups = q.groups[:len(q.groups):len(q.groups)]
+	c.havings = q.havings[:len(q.havings):len(q.havings)]
+	c.orders = q.orders[:len(q.orders):len(q.orders)]
+	c.unions = q.unions[:len(q.unions):len(q.unions)]
 
 	return &c
 }
@@ -201,10 +222,12 @@ func (q *Query) fail(err error) *Query {
 }
 
 // Select appends columns to the select list. Column names may include aliases
-// (such as "users.name as author") and JSON paths (such as "options->language
-// as language"). Without Select, the query reads every column (*).
+// (such as "users.name as author"), JSON paths (such as "options->language as
+// language"), and aggregate expressions (such as "max(posts.id) as latest_id").
+// Without Select, the query reads every column (*).
 func (q *Query) Select(columns ...string) *Query {
 	c := q.clone()
+	c.columns = slices.Grow(c.columns, len(columns))
 	for _, column := range columns {
 		c.columns = append(c.columns, named(column))
 	}
@@ -243,10 +266,24 @@ func (q *Query) Distinct() *Query {
 // SelectSub appends a scalar subquery to the select list under alias:
 //
 //	posts := db.Table("posts").SelectRaw("count(*)").WhereColumn("posts.user_id", "=", "users.id")
-//	err := db.Table("users").Select("name").SelectSub(posts, "posts_count").Get(ctx, &users)
+//	users, err := db.Table("users").Select("name").SelectSub(posts, "posts_count").Get[User](ctx)
 func (q *Query) SelectSub(sub *Query, alias string) *Query {
 	c := q.clone()
 	c.columns = append(c.columns, unnamed(subquery(sub, alias)))
+
+	return c
+}
+
+// SelectExists appends a boolean EXISTS subquery to the select list under alias:
+//
+//	posts := db.Table("posts").SelectRaw("1").WhereColumn("posts.user_id", "=", "users.id")
+//	users, err := db.Table("users").Select("name").SelectExists(posts, "has_posts").Get[User](ctx)
+func (q *Query) SelectExists(sub *Query, alias string) *Query {
+	c := q.clone()
+	c.columns = append(c.columns, unnamed(func(conn *DB) (Expr, error) {
+		sql, args, err := sub.compileSelect(conn)
+		return Expr{SQL: "exists (" + sql + ") as " + conn.dialect.quotePart(alias), Args: args}, err
+	}))
 
 	return c
 }
@@ -255,7 +292,7 @@ func (q *Query) SelectSub(sub *Query, alias string) *Query {
 // under alias, analogous to [Table]:
 //
 //	totals := db.Table("orders").Select("user_id").SelectRaw("sum(total) as spent").GroupBy("user_id")
-//	err := db.TableSub(totals, "totals").Where("spent", ">", 1000).Get(ctx, &customers)
+//	customers, err := db.TableSub(totals, "totals").Where("spent", ">", 1000).Get[Customer](ctx)
 //
 // Queries started with TableSub are read-only; calling insert, update, delete,
 // or truncate methods on them returns an error.
@@ -336,6 +373,12 @@ func (q *Query) JoinSub(sub *Query, alias, first, operator, second string) *Quer
 	return q.joinOn("inner join", "", subquery(sub, alias), onColumns(first, operator, second))
 }
 
+// JoinSubOn adds an inner join against the result set of subquery sub under
+// alias, using custom join conditions built inside on as in [Query.JoinOn].
+func (q *Query) JoinSubOn(sub *Query, alias string, on func(q *Query) *Query) *Query {
+	return q.joinOn("inner join", "", subquery(sub, alias), on)
+}
+
 // LeftJoinSub adds a left outer join against the result set of subquery sub
 // under alias.
 func (q *Query) LeftJoinSub(sub *Query, alias, first, operator, second string) *Query {
@@ -380,6 +423,9 @@ func (q *Query) joinOn(kind, table string, source fragment, on func(q *Query) *Q
 var operators = []string{"=", "<>", "!=", "<", "<=", ">", ">=", "like", "not like"}
 
 func checkOperator(operator string) (string, error) {
+	if slices.Contains(operators, operator) {
+		return operator, nil
+	}
 	op := strings.ToLower(strings.TrimSpace(operator))
 	if !slices.Contains(operators, op) {
 		return "", fmt.Errorf("db: %q isn't an operator: use one of %s", operator, strings.Join(operators, ", "))
@@ -389,9 +435,9 @@ func checkOperator(operator string) (string, error) {
 }
 
 // Where adds an AND condition comparing column with value using operator, such
-// as Where("votes", ">", 100). Comparing with nil translates "=" to IS NULL and
-// "<>" or "!=" to IS NOT NULL. value may also be a raw [Expr] or a scalar
-// subquery.
+// as Where("votes", ">", 100). Comparing with nil or a nil pointer translates
+// "=" to IS NULL and "<>" or "!=" to IS NOT NULL. value may also be a raw
+// [Expr] or a scalar subquery.
 //
 // column may include a JSON path such as "options->language" or
 // "options->languages[0]". Pass a Go value matching the JSON type: a number for
@@ -452,14 +498,16 @@ func (q *Query) where(boolean, column, operator string, value any) *Query {
 		return q.fail(err)
 	}
 
-	return q.add(boolean, func(conn *DB) (Expr, error) {
-		left, bind, err := conn.dialect.compared(column, value)
-		if err != nil {
-			return Expr{}, err
-		}
-
-		return comparison(conn, Expr{SQL: left}, op, bind(value))
+	c := q.clone()
+	c.wheres = append(c.wheres, condition{
+		boolean: boolean,
+		kind:    condCompare,
+		column:  column,
+		op:      op,
+		value:   value,
 	})
+
+	return c
 }
 
 // operand returns the SQL for a value: a placeholder, a raw expression, a
@@ -480,7 +528,7 @@ func (d *DB) operand(value any) (Expr, error) {
 
 func (q *Query) add(boolean string, sql fragment) *Query {
 	c := q.clone()
-	c.wheres = append(c.wheres, condition{boolean, sql})
+	c.wheres = append(c.wheres, condition{boolean: boolean, sql: sql})
 
 	return c
 }
@@ -530,22 +578,56 @@ func (q *Query) WhereGroupOn(group func(conn *DB, q *Query) *Query) *Query {
 	})
 }
 
+// A scopeFrame marks where an active [Query.Scope] call's own conditions start
+// in Query.wheres, so nested scopes only regroup conditions inside their
+// enclosing scope and Scope can tell whether its callback built on base.
+type scopeFrame struct {
+	floor int
+}
+
 // Scope applies scope to q and parenthesizes any conditions scope adds so an
 // [Query.OrWhere] inside scope cannot broaden conditions outside it. If q
 // already contains top-level OR conditions, Scope parenthesizes them too so
 // the scoped conditions constrain all prior branches.
 func (q *Query) Scope(scope func(q *Query) *Query) *Query {
-	scoped := scope(q)
-	if scoped.err != nil || len(scoped.wheres) <= len(q.wheres) {
-		return scoped
+	parentFloor := 0
+	if q.scope != nil {
+		parentFloor = q.scope.floor
 	}
 
 	before := slices.Clone(q.wheres)
-	if slices.ContainsFunc(before[min(1, len(before)):], func(c condition) bool { return c.boolean == "or" }) {
-		before = []condition{{"and", parenthesized(before)}}
+	segment := before[parentFloor:]
+	if slices.ContainsFunc(segment[min(1, len(segment)):], func(c condition) bool { return c.boolean == "or" }) {
+		before = append(before[:parentFloor:parentFloor], condition{boolean: "and", sql: parenthesized(segment)})
 	}
+
+	frame := &scopeFrame{floor: len(before)}
+	base := q.clone()
+	base.wheres = before
+	base.scope = frame
+
+	scoped := scope(base)
+	if q.err != nil {
+		return q
+	}
+	if scoped.err != nil {
+		return scoped
+	}
+
+	added := scoped.wheres
+	if scoped.scope == frame {
+		added = scoped.wheres[frame.floor:]
+	}
+
 	c := scoped.clone()
-	c.wheres = append(before, condition{"and", parenthesized(scoped.wheres[len(q.wheres):])})
+	c.scope = q.scope
+	if len(added) == 0 {
+		c.wheres = slices.Clone(q.wheres)
+
+		return c
+	}
+
+	c.wheres = append(slices.Clone(before), condition{boolean: "and", sql: parenthesized(slices.Clone(added))})
 
 	return c
 }
@@ -596,24 +678,16 @@ func (q *Query) whereIn(column, operator string, values any) *Query {
 		return q.add("and", fixed("1 = 1"))
 	}
 
-	return q.add("and", func(conn *DB) (Expr, error) {
-		left, bind, err := conn.dialect.compared(column, args...)
-		if err != nil {
-			return Expr{}, err
-		}
-		list := make([]string, len(args))
-		var bound []any
-		for i, arg := range args {
-			operand, err := conn.operand(bind(arg))
-			if err != nil {
-				return Expr{}, err
-			}
-			list[i] = operand.SQL
-			bound = append(bound, operand.Args...)
-		}
-
-		return Expr{SQL: left + " " + operator + " (" + strings.Join(list, ", ") + ")", Args: bound}, nil
+	c := q.clone()
+	c.wheres = append(c.wheres, condition{
+		boolean: "and",
+		kind:    condIn,
+		column:  column,
+		op:      operator,
+		values:  args,
 	})
+
+	return c
 }
 
 // WhereNull filters rows where column is NULL.
@@ -719,9 +793,9 @@ func (q *Query) WhereSub(sub *Query, operator string, value any) *Query {
 }
 
 // comparison returns the condition that left compares with value, where
-// nil is NULL.
+// nil, or a nil pointer such as (*int)(nil), is NULL.
 func comparison(conn *DB, left Expr, op string, value any) (Expr, error) {
-	if value == nil {
+	if isNilValue(value) {
 		switch op {
 		case "=":
 			return Expr{SQL: left.SQL + " is null", Args: left.Args}, nil
@@ -1028,7 +1102,7 @@ func (q *Query) GroupBy(columns ...string) *Query {
 // parentheses and joined with AND.
 func (q *Query) HavingRaw(sql string, args ...any) *Query {
 	c := q.clone()
-	c.havings = append(c.havings, condition{"and", fixed("("+sql+")", args...)})
+	c.havings = append(c.havings, condition{boolean: "and", sql: fixed("("+sql+")", args...)})
 
 	return c
 }
@@ -1059,7 +1133,7 @@ func (q *Query) having(boolean, column, operator string, value any) *Query {
 	}
 
 	c := q.clone()
-	c.havings = append(c.havings, condition{boolean, func(conn *DB) (Expr, error) {
+	c.havings = append(c.havings, condition{boolean: boolean, sql: func(conn *DB) (Expr, error) {
 		left, err := conn.dialect.aggregated(column)
 		if err != nil {
 			return Expr{}, err
@@ -1072,6 +1146,21 @@ func (q *Query) having(boolean, column, operator string, value any) *Query {
 }
 
 var aggregate = regexp.MustCompile(`(?i)^(count|sum|avg|min|max)\(\s*(distinct\s+)?(.+?)\s*\)$`)
+
+// selected returns the SQL for a column in a SELECT list: a column name, JSON
+// path, or aggregate expression such as "max(posts.id) as latest_id".
+func (d Dialect) selected(name string) (string, error) {
+	if strings.Contains(name, "(") {
+		if expr, alias, ok := cutAlias(name); ok {
+			sql, err := d.aggregated(expr)
+			return sql + " as " + d.quotePart(alias), err
+		}
+
+		return d.aggregated(name)
+	}
+
+	return d.column(name)
+}
 
 // aggregated returns the SQL for a column, or for an aggregate of one, as
 // [Query.Having] takes it.
@@ -1108,7 +1197,7 @@ func (q *Query) OrderByDesc(column string) *Query {
 }
 
 func (q *Query) orderBy(column string, desc bool) *Query {
-	return q.order(order{column, desc, sortedBy(column, desc)})
+	return q.order(order{column: column, desc: desc})
 }
 
 // sortedBy returns the order by item that sorts by column.
@@ -1263,7 +1352,7 @@ func (q *Query) OrderBySub(sub *Query) *Query {
 // subquery sub:
 //
 //	lastLogin := db.Table("logins").SelectRaw("max(created_at)").WhereColumn("logins.user_id", "=", "users.id")
-//	err := db.Table("users").OrderBySubDesc(lastLogin).Get(ctx, &users)
+//	users, err := db.Table("users").OrderBySubDesc(lastLogin).Get[User](ctx)
 func (q *Query) OrderBySubDesc(sub *Query) *Query {
 	return q.orderBySub(sub, true)
 }
@@ -1303,8 +1392,8 @@ func (q *Query) order(o order) *Query {
 // zero return no rows.
 func (q *Query) Limit(n int) *Query {
 	c := q.clone()
-	n = max(n, 0)
-	c.limit = &n
+	c.limit = max(n, 0)
+	c.hasLimit = true
 
 	return c
 }
@@ -1361,7 +1450,7 @@ func (q *Query) SharedLock() *Query {
 // SkipLocked skips rows already locked by another transaction instead of
 // waiting, letting multiple workers claim distinct rows concurrently:
 //
-//	err := db.Table("exports").WhereNull("started_at").OrderBy("id").SkipLocked().First(ctx, &export)
+//	export, err := db.Table("exports").WhereNull("started_at").OrderBy("id").SkipLocked().First[Export](ctx)
 //
 // SkipLocked modifies the query's lock mode and defaults to FOR UPDATE when no
 // lock was set. On SQLite, SkipLocked is a no-op.
@@ -1392,7 +1481,7 @@ func (q *Query) waiting(wait string) *Query {
 // clauses on q apply to the combined result set:
 //
 //	unnamed := db.Table("users").WhereNull("first_name")
-//	err := db.Table("users").WhereNull("last_name").Union(unnamed).OrderBy("id").Get(ctx, &users)
+//	users, err := db.Table("users").WhereNull("last_name").Union(unnamed).OrderBy("id").Get[User](ctx)
 func (q *Query) Union(other *Query) *Query {
 	return q.union(other, false)
 }

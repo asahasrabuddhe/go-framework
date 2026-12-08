@@ -32,12 +32,14 @@ func CreateTables(ctx context.Context) error {
 
 	err := schema.Create(ctx, jobsTable, func(table *schema.Blueprint) {
 		table.ID()
-		table.String("queue").Index()
+		table.String("queue")
 		table.LongText("payload")
 		table.Integer("attempts").Default(0)
 		table.Timestamp("reserved_at").Nullable()
 		table.Timestamp("available_at")
 		table.Timestamp("created_at")
+
+		table.Index("queue", "id")
 	})
 	if err != nil {
 		return err

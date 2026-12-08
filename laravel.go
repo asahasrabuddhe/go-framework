@@ -47,6 +47,7 @@ import (
 	"go.laravel.com/head"
 	"go.laravel.com/httpclient"
 	"go.laravel.com/internal/authguard"
+	"go.laravel.com/internal/inertiadevtools"
 	"go.laravel.com/internal/scope"
 	"go.laravel.com/internal/socialdrivers"
 	"go.laravel.com/internal/telemetry"
@@ -189,7 +190,7 @@ type Options struct {
 	// [cache.Store]. When nil, Laravel uses the store named by CACHE_STORE.
 	Cache cache.Store
 	// CacheStores registers additional named cache stores, such as a Memcached
-	// store. CACHE_STORE, CACHE_FAILOVER_STORES, and [cache.Named] can select
+	// store. CACHE_STORE, CACHE_FAILOVER_STORES, and [cache.Use] can select
 	// them, and a store using a built-in name such as redis replaces the
 	// built-in store.
 	CacheStores map[string]cache.Store
@@ -592,6 +593,10 @@ func New(options Options) (*App, error) {
 	assets := vite.New(cmp.Or(public, "public"))
 	assets.Cache = !cfg.App.Debug
 
+	if cfg.App.Env == config.Local && cfg.Inertia.DevTools {
+		m.Global.Append(&inertiadevtools.Recorder{})
+	}
+
 	*app = App{
 		kernel: &web.Kernel{
 			Config:     cfg,
@@ -849,7 +854,6 @@ func openDatabase(cfg *config.Config, name string, connection config.Connection,
 	}, drivers...)
 }
 
-// openConnections opens the named connections in config.Database.Connections.
 func openConnections(cfg *config.Config, logger *slog.Logger, drivers []db.Driver, listener db.Listener) (map[string]*db.DB, error) {
 	connections := map[string]*db.DB{}
 	var errs []error
@@ -947,9 +951,7 @@ func useDefaultConnection(database *config.Database) error {
 	if !ok {
 		return fmt.Errorf("laravel: DB_CONNECTION is set to %q, which isn't a connection in config.Database.Connections", database.Default)
 	}
-	database.URL, database.WriteURL, database.ReadHosts, database.Sticky = connection.URL, connection.WriteURL, connection.ReadHosts, connection.Sticky
-	database.MaxConnections = connection.MaxConnections
-	database.TimePrecision, database.MaxLifetime = connection.TimePrecision, connection.MaxLifetime
+	database.Connection = connection
 
 	return nil
 }
@@ -971,7 +973,7 @@ type Middleware struct {
 	// API runs on routes registered in [Routes.API].
 	API web.Stack
 	// Proxies lists IP addresses and CIDR networks whose X-Forwarded-* headers
-	// Laravel trusts, such as 10.0.0.0/8. Use "*" to trust every proxy. On
+	// Laravel trusts, such as 10.0.0.0/8. Use "*" to trust the calling proxy. On
 	// Laravel Cloud, Proxies defaults to "*".
 	Proxies []string
 }
@@ -1002,7 +1004,6 @@ func newMiddleware(cfg *config.Config, conn *db.DB, connections map[string]*db.D
 			middleware.SecurityHeaders{},
 			middleware.TrustHosts{},
 			middleware.HandleCORS{},
-			middleware.PreventRequestsDuringMaintenance{},
 			middleware.SpoofMethods{},
 			middleware.TrimStrings{},
 			middleware.ConvertEmptyStrings{},

@@ -29,6 +29,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/internal/symbol"
@@ -60,9 +61,9 @@ func (f MiddlewareFunc) Handle(r *Request, next Next) *Response {
 // Through wraps h in middleware, with the first element running outermost.
 func (h Handler) Through(middleware ...Middleware) Handler {
 	for _, m := range slices.Backward(middleware) {
-		inner := h
+		next := h.Respond
 		h = func(r *Request) *Response {
-			return m.Handle(r, inner.Respond)
+			return m.Handle(r, next)
 		}
 	}
 
@@ -104,6 +105,22 @@ func (h Handler) Respond(r *Request) (res *Response) {
 	return res
 }
 
+type withinFrame struct {
+	req   Request
+	state state
+}
+
+var (
+	withinAnswerPool = sync.Pool{
+		New: func() any { return make(chan *Response, 1) },
+	}
+	withinTimerPool = sync.Pool{}
+)
+
+func runWithin(h Handler, run *Request, answered chan *Response) {
+	answered <- h.Respond(run)
+}
+
 // Within returns a [Handler] that cancels the request context with cause and
 // responds with 503 Service Unavailable if h exceeds timeout or is still
 // running at the server's shutdown deadline.
@@ -115,36 +132,57 @@ func (h Handler) Within(timeout time.Duration, cause error) Handler {
 	return func(r *Request) *Response {
 		// The context stays live after an answer in time, since a streamed
 		// body is sent after the handler returns.
-		ctx, cancel := context.WithCancelCause(r.Context())
-		timedOut := make(chan struct{})
-		timer := time.AfterFunc(timeout, func() {
-			cancel(cause)
-			close(timedOut)
-		})
-		defer timer.Stop()
+		parent := r.Context()
+		ctx, cancel := context.WithCancelCause(parent)
 
-		detached := *r.state
-		run := &Request{Request: r.Request.WithContext(ctx), state: &detached}
-		answered := make(chan *Response, 1)
-		go func() { answered <- h.Respond(run) }()
+		var timer *time.Timer
+		if pooled := withinTimerPool.Get(); pooled != nil {
+			timer = pooled.(*time.Timer)
+			timer.Reset(timeout)
+		} else {
+			timer = time.NewTimer(timeout)
+		}
+		defer func() {
+			timer.Stop()
+			withinTimerPool.Put(timer)
+		}()
+
+		frame := &withinFrame{state: *r.state}
+		frame.req = Request{Request: r.Request.WithContext(ctx), state: &frame.state}
+
+		answered := withinAnswerPool.Get().(chan *Response)
+		go runWithin(h, &frame.req, answered)
+
+		unavailable := func(cause error) *Response {
+			cancel(cause)
+			return Fail(&Error{Status: http.StatusServiceUnavailable, Err: cause})
+		}
 
 		var res *Response
 		select {
 		case res = <-answered:
-		case <-ctx.Done():
-			if stopped := context.Cause(ctx); stopped == cause || stopped == ErrShutdown {
-				return Fail(&Error{Status: http.StatusServiceUnavailable, Err: stopped})
+		case <-timer.C:
+			return unavailable(cause)
+		case <-parent.Done():
+			if stopped := context.Cause(parent); stopped == ErrShutdown {
+				return unavailable(stopped)
 			}
 
 			// The visitor left, so wait for the handler's answer up to the
 			// timeout.
 			select {
 			case res = <-answered:
-			case <-timedOut:
-				return Fail(&Error{Status: http.StatusServiceUnavailable, Err: cause})
+			case <-timer.C:
+				return unavailable(cause)
 			}
 		}
-		r.state.pipeline = detached.pipeline
+		withinAnswerPool.Put(answered)
+		if res.stream == nil {
+			cancel(nil)
+		} else {
+			r.OnFinish(func() { cancel(nil) })
+		}
+		r.state.pipeline = frame.state.pipeline
 
 		return res
 	}

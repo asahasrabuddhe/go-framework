@@ -382,7 +382,7 @@ func TestTheDatabaseCacheMayKeepLocksOnAnotherConnection(t *testing.T) {
 				if err := cache.Put(r, "invoice", "paid", time.Minute); err != nil {
 					return web.Fail(err)
 				}
-				if acquired, err := cache.Lock(r, "invoices", 1500*time.Millisecond).Acquire(r); err != nil || !acquired {
+				if acquired, err := cache.Lock("invoices", 1500*time.Millisecond).Acquire(r); err != nil || !acquired {
 					return web.Fail(fmt.Errorf("acquired the lock: %v, %w", acquired, err))
 				}
 				return web.NoContent()
@@ -468,7 +468,7 @@ func TestStickyConnectionsReadTheirOwnWritesForTheRestOfTheRequest(t *testing.T)
 	}
 	options.Config.Database.URL = "sqlite::memory:"
 	options.Config.Database.Connections = map[string]config.Connection{
-		"primary": {URL: writerURL, ReadHosts: []string{replica.Host}, Sticky: true},
+		"primary": {URL: writerURL, ReadHosts: []string{replica.Host}},
 	}
 
 	client := laraveltest.New(t, options)

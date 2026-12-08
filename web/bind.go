@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/date"
@@ -47,7 +48,37 @@ func (r *Request) Bind[T any]() (T, error) {
 // BindInto decodes the request's body input into the struct pointed to by dst.
 // BindInto panics if dst is not a non-nil pointer.
 func (r *Request) BindInto(dst any) error {
-	return r.check(dst, false)
+	target := reflect.ValueOf(dst)
+	if target.Kind() != reflect.Pointer || target.IsNil() {
+		panic(fmt.Sprintf("web: Bind and Validate need a non-nil pointer, not %T", dst))
+	}
+	elem := target.Elem()
+	dot.CheckSometimes(elem.Type())
+	checkBindSchema(elem.Type())
+
+	return r.check(elem, dst, false, nil)
+}
+
+const maxBindErrorBytes = 256 << 10
+
+type bindFailures struct {
+	entries map[jsontext.Pointer]validation.Failure
+	bytes   int
+}
+
+func (f *bindFailures) record(path jsontext.Pointer, failure validation.Failure) {
+	if f.entries == nil {
+		f.entries = map[jsontext.Pointer]validation.Failure{}
+	}
+	if _, exists := f.entries[path]; exists {
+		f.entries[path] = failure
+		return
+	}
+	if len(f.entries) > 0 && f.bytes >= maxBindErrorBytes {
+		return
+	}
+	f.entries[path] = failure
+	f.bytes += len(path)*2 + 32
 }
 
 // A binder decodes input into a struct. A value it can't store fails as
@@ -56,10 +87,41 @@ func (r *Request) BindInto(dst any) error {
 type binder struct {
 	files            map[jsontext.Pointer][]*Upload
 	mixed            map[jsontext.Pointer]bool
-	failed           map[jsontext.Pointer]validation.Failure
+	failed           *bindFailures
 	numberText       map[jsontext.Pointer]string
 	preserveDefaults bool
 	transform        string
+	pathBuf          [8]string
+	path             []string
+}
+
+func (b *binder) push(token string) {
+	if b.path == nil {
+		b.path = b.pathBuf[:0]
+	}
+	b.path = append(b.path, token)
+}
+
+func (b *binder) pop() {
+	b.path = b.path[:len(b.path)-1]
+}
+
+func (b *binder) pointer() jsontext.Pointer {
+	switch len(b.path) {
+	case 0:
+		return ""
+	case 1:
+		s := b.path[0]
+		if !strings.ContainsAny(s, "~/") {
+			return jsontext.Pointer("/" + s)
+		}
+	case 2:
+		s0, s1 := b.path[0], b.path[1]
+		if !strings.ContainsAny(s0, "~/") && !strings.ContainsAny(s1, "~/") {
+			return jsontext.Pointer("/" + s0 + "/" + s1)
+		}
+	}
+	return pointerOf(b.path)
 }
 
 // mixedInput stands in for input at a path where uploads meet other input,
@@ -87,31 +149,31 @@ func textOf(value any) (string, bool) {
 	return "", false
 }
 
+var bindSchemaValid sync.Map // reflect.Type -> struct{}
+
 // checkBindSchema panics when t (or any bindable field reachable from it)
 // uses a Go type that HTTP request binding can never decode into, such as a
 // non-empty interface, func, chan, complex number, uintptr, or unsafe.Pointer.
 func checkBindSchema(t reflect.Type) {
+	if _, ok := bindSchemaValid.Load(t); ok {
+		return
+	}
 	checkBindType(t, "", nil, map[reflect.Type]bool{})
+	bindSchemaValid.Store(t, struct{}{})
 }
 
 func checkBindType(t reflect.Type, fieldName string, owner reflect.Type, seen map[reflect.Type]bool) {
-	if t == nil || t == fileType || t == filesType || t == timeType || t == dateType || t == decimalType {
+	if t == nil || t == fileType || t == filesType {
 		return
 	}
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
-		if t == timeType || t == dateType || t == decimalType {
-			return
-		}
 	}
 	if dot.Sometimes(t) {
 		checkBindType(t.Field(0).Type, fieldName, owner, seen)
 		return
 	}
-	if reflect.PointerTo(t).Implements(textUnmarshaler) {
-		return
-	}
-	if seen[t] {
+	if decodesText(t) || seen[t] {
 		return
 	}
 	seen[t] = true
@@ -166,7 +228,7 @@ func isTransformableStringType(t reflect.Type, seen map[reflect.Type]bool) bool 
 		}
 		break
 	}
-	if t == nil || reflect.PointerTo(t).Implements(textUnmarshaler) {
+	if t == nil || decodesText(t) {
 		return false
 	}
 
@@ -182,20 +244,56 @@ func isTransformableStringType(t reflect.Type, seen map[reflect.Type]bool) bool 
 	}
 }
 
-func (b *binder) fail(path jsontext.Pointer, rule string) {
-	b.failed[path] = validation.Failure{Rule: rule}
+type bindFieldMeta struct {
+	name      string
+	index     []int
+	transform string
+	sometimes bool
 }
 
-func (b *binder) decode(target reflect.Value, value any, path jsontext.Pointer) {
-	if dot.Sometimes(target.Type()) {
-		panic(fmt.Sprintf("validation: %s can only be used as a direct struct field", target.Type()))
+var bindStructCache sync.Map // reflect.Type -> []bindFieldMeta
+
+func bindFieldsFor(t reflect.Type) []bindFieldMeta {
+	if v, ok := bindStructCache.Load(t); ok {
+		return v.([]bindFieldMeta)
 	}
-	if b.mixed[path] {
+	fields := dot.Fields(t)
+	metas := make([]bindFieldMeta, len(fields))
+	for i, f := range fields {
+		metas[i] = bindFieldMeta{
+			name:      f.Name,
+			index:     f.Index,
+			transform: f.Tag.Get("transform"),
+			sometimes: dot.Sometimes(f.Type),
+		}
+	}
+	actual, _ := bindStructCache.LoadOrStore(t, metas)
+
+	return actual.([]bindFieldMeta)
+}
+
+func (b *binder) fail(rule string) {
+	b.failed.record(b.pointer(), validation.Failure{Rule: rule})
+}
+
+func (b *binder) decode(target reflect.Value, value any) {
+	t := target.Type()
+	if dot.Sometimes(t) {
+		panic(fmt.Sprintf("validation: %s can only be used as a direct struct field", t))
+	}
+	var ptr jsontext.Pointer
+	if len(b.files) > 0 || len(b.mixed) > 0 {
+		ptr = b.pointer()
+	}
+	if len(b.mixed) > 0 && b.mixed[ptr] {
 		value = mixedInput{}
 	}
-	files := b.files[path]
-	if t := target.Type(); t == fileType || t == filesType {
-		b.decodeUploads(target, value, files, path)
+	var files []*Upload
+	if len(b.files) > 0 {
+		files = b.files[ptr]
+	}
+	if t == fileType || t == filesType {
+		b.decodeUploads(target, value, files)
 		return
 	}
 
@@ -204,174 +302,166 @@ func (b *binder) decode(target reflect.Value, value any, path jsontext.Pointer) 
 		value = files[0]
 	}
 
-	if value == nil || (b.preserveDefaults && isBlankString(value)) {
-		if !b.preserveDefaults {
-			if isPlainStruct(target.Type()) {
-				b.decodeStruct(target, nil, path)
-			} else {
-				target.SetZero()
-			}
-			return
-		}
-		if isPlainStruct(target.Type()) {
-			b.decodeStruct(target, nil, path)
+	if value == nil || b.preserveDefaults && isBlankString(value) {
+		if isPlainStruct(t) {
+			b.decodeStruct(target, nil)
+		} else if !b.preserveDefaults {
+			target.SetZero()
 		}
 		return
 	}
 
-	if t := target.Type(); t == timeType || t == dateType || target.CanAddr() && target.Addr().Type().Implements(textUnmarshaler) {
-		b.decodeText(target, value, path)
+	if decodesText(t) {
+		b.decodeText(target, value, ptr)
 		return
 	}
 
 	switch target.Kind() {
 	case reflect.Pointer:
-		if b.preserveDefaults && !target.IsNil() && isPlainStruct(target.Type().Elem()) {
-			cloned := reflect.New(target.Type().Elem())
+		if b.preserveDefaults && !target.IsNil() && isPlainStruct(t.Elem()) {
+			cloned := reflect.New(t.Elem())
 			cloned.Elem().Set(target.Elem())
 			target.Set(cloned)
 		} else {
-			target.Set(reflect.New(target.Type().Elem()))
+			target.Set(reflect.New(t.Elem()))
 		}
-		b.decode(target.Elem(), value, path)
+		b.decode(target.Elem(), value)
 	case reflect.Interface:
 		switch _, mixed := value.(mixedInput); {
 		case mixed:
-			b.fail(path, "invalid")
+			b.fail("invalid")
 		case target.NumMethod() == 0:
-			target.Set(reflect.ValueOf(b.uploaded(value, path)))
+			if len(b.files) > 0 {
+				target.Set(reflect.ValueOf(b.uploaded(value, ptr)))
+			} else {
+				target.Set(reflect.ValueOf(value))
+			}
 		default:
 			if !b.preserveDefaults {
 				target.SetZero()
 			}
-			b.fail(path, "invalid")
+			b.fail("invalid")
 		}
 	case reflect.String:
 		if text, ok := value.(string); ok {
-			target.SetString(dot.ApplyTransform(text, b.transform))
+			if b.transform != "" {
+				text = dot.ApplyTransform(text, b.transform)
+			}
+			target.SetString(text)
 		} else {
-			b.fail(path, "string")
+			b.fail("string")
 		}
 	case reflect.Bool:
 		if truth, ok := scalar.ParseBool(value); ok {
 			target.SetBool(truth)
 		} else {
-			b.fail(path, "boolean")
+			b.fail("boolean")
 		}
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		number, ok := scalar.ParseInt(value, b.numberText[path])
+		number, ok := scalar.ParseInt(value, b.numberTextAt(ptr))
 		if ok && !target.OverflowInt(number) {
 			target.SetInt(number)
 		} else {
-			b.fail(path, "integer")
+			b.fail("integer")
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		number, negative, ok := scalar.ParseUint(value, b.numberText[path])
+		number, negative, ok := scalar.ParseUint(value, b.numberTextAt(ptr))
 		switch {
 		case negative:
-			b.failed[path] = validation.Failure{Rule: "min", Replace: map[string]string{"min": "0"}}
+			b.failed.record(b.pointer(), validation.Failure{Rule: "min", Replace: map[string]string{"min": "0"}})
 		case ok && !target.OverflowUint(number):
 			target.SetUint(number)
 		default:
-			b.fail(path, "integer")
+			b.fail("integer")
 		}
 	case reflect.Float32, reflect.Float64:
 		if number, ok := (validation.Field{Value: value}).Number(); ok && !target.OverflowFloat(number) {
 			target.SetFloat(number)
 		} else {
-			b.fail(path, "numeric")
+			b.fail("numeric")
 		}
 	case reflect.Struct:
 		if fields, ok := value.(map[string]any); ok {
-			b.decodeStruct(target, fields, path)
+			b.decodeStruct(target, fields)
 		} else {
-			b.fail(path, "array")
+			b.fail("array")
 		}
 	case reflect.Slice:
 		keys, items, ok := list(value)
 		if !ok {
-			b.fail(path, "list")
+			b.fail("list")
 			return
 		}
-		target.Set(reflect.MakeSlice(target.Type(), len(items), len(items)))
-		elemBinder := *b
-		elemBinder.preserveDefaults = false
+		target.Set(reflect.MakeSlice(t, len(items), len(items)))
+		prevPreserve := b.preserveDefaults
+		b.preserveDefaults = false
 		for i, item := range items {
-			elemBinder.decodeItem(target.Index(i), item, path.AppendToken(keys[i]))
+			b.push(keys[i])
+			b.decodeItem(target.Index(i), item)
+			b.pop()
 		}
+		b.preserveDefaults = prevPreserve
 	case reflect.Array:
 		keys, items, ok := list(value)
 		if !ok {
-			b.fail(path, "list")
+			b.fail("list")
 			return
 		}
 		if len(items) > target.Len() {
-			b.failed[path] = validation.Failure{
+			b.failed.record(b.pointer(), validation.Failure{
 				Rule:    "max",
 				Replace: map[string]string{"max": strconv.Itoa(target.Len())},
-			}
+			})
 			return
 		}
-		elemBinder := *b
-		elemBinder.preserveDefaults = false
+		prevPreserve := b.preserveDefaults
+		b.preserveDefaults = false
 		for i, item := range items {
 			target.Index(i).SetZero()
-			elemBinder.decodeItem(target.Index(i), item, path.AppendToken(keys[i]))
+			b.push(keys[i])
+			b.decodeItem(target.Index(i), item)
+			b.pop()
 		}
-		if len(items) < target.Len() {
-			used := make(map[string]bool, target.Len())
-			for _, k := range keys {
-				used[k] = true
-			}
-			nextUnused := 0
-			elemType := target.Type().Elem()
-			requireSlot := holdsValue(elemType) && !isPlainStruct(elemType)
-			for i := len(items); i < target.Len(); i++ {
-				target.Index(i).SetZero()
-				key := strconv.Itoa(i)
-				if used[key] {
-					for used[strconv.Itoa(nextUnused)] {
-						nextUnused++
-					}
-					key = strconv.Itoa(nextUnused)
-					nextUnused++
-				}
-				used[key] = true
-				if requireSlot {
-					b.fail(path.AppendToken(key), "required")
-				}
-			}
+		b.preserveDefaults = prevPreserve
+		for i := len(items); i < target.Len(); i++ {
+			target.Index(i).SetZero()
+		}
+		if len(items) < target.Len() && holdsValue(t.Elem()) && !isPlainStruct(t.Elem()) {
+			b.failMissingArraySlots(keys, target.Len())
 		}
 	case reflect.Map:
 		fields, ok := value.(map[string]any)
-		if !ok || target.Type().Key().Kind() != reflect.String {
-			b.fail(path, "array")
+		if !ok || t.Key().Kind() != reflect.String {
+			b.fail("array")
 			return
 		}
-		target.Set(reflect.MakeMapWithSize(target.Type(), len(fields)))
-		elemBinder := *b
-		elemBinder.preserveDefaults = false
+		target.Set(reflect.MakeMapWithSize(t, len(fields)))
+		prevPreserve := b.preserveDefaults
+		b.preserveDefaults = false
 		for key, item := range fields {
-			element := reflect.New(target.Type().Elem()).Elem()
-			elemBinder.decodeItem(element, item, path.AppendToken(key))
-			target.SetMapIndex(reflect.ValueOf(key).Convert(target.Type().Key()), element)
+			element := reflect.New(t.Elem()).Elem()
+			b.push(key)
+			b.decodeItem(element, item)
+			b.pop()
+			target.SetMapIndex(reflect.ValueOf(key).Convert(t.Key()), element)
 		}
+		b.preserveDefaults = prevPreserve
 	default:
 		if !b.preserveDefaults {
 			target.SetZero()
 		}
-		b.fail(path, "invalid")
+		b.fail("invalid")
 	}
 }
 
 // decodeUploads decodes the uploads at path into a field for one upload or
 // a list of them.
-func (b *binder) decodeUploads(target reflect.Value, value any, files []*Upload, path jsontext.Pointer) {
+func (b *binder) decodeUploads(target reflect.Value, value any, files []*Upload) {
 	switch {
 	case value != nil, target.Type() == fileType && len(files) > 1:
 		// Validation sees several uploads as a list, so a field for one
 		// would hold an upload no rule measured.
-		b.fail(path, "file")
+		b.fail("file")
 	case target.Type() == filesType:
 		target.Set(reflect.ValueOf(files))
 	case len(files) > 0:
@@ -383,27 +473,27 @@ func (b *binder) decodeUploads(target reflect.Value, value any, files []*Upload,
 
 // decodeText decodes value into a field that reads text: a time, a date,
 // or an [encoding.TextUnmarshaler].
-func (b *binder) decodeText(target reflect.Value, value any, path jsontext.Pointer) {
+func (b *binder) decodeText(target reflect.Value, value any, ptr jsontext.Pointer) {
 	switch target.Type() {
 	case timeType:
 		if parsed, ok := datetime.Time(stringOf(value)); ok {
 			target.Set(reflect.ValueOf(parsed))
 		} else {
-			b.fail(path, "date")
+			b.fail("date")
 		}
 		return
 	case dateType:
 		if parsed, ok := datetime.Date(stringOf(value)); ok {
 			target.Set(reflect.ValueOf(date.Of(parsed)))
 		} else {
-			b.fail(path, "date")
+			b.fail("date")
 		}
 		return
 	}
 
 	text, ok := textOf(value)
 	if _, number := value.(float64); number {
-		text = cmp.Or(b.numberText[path], text)
+		text = cmp.Or(b.numberTextAt(ptr), text)
 	}
 	// Unmarshal into a fresh value: UnmarshalText may reuse or leave half
 	// written the memory of the value it replaces, such as a big.Int's
@@ -419,8 +509,21 @@ func (b *binder) decodeText(target reflect.Value, value any, path jsontext.Point
 		case decimalType:
 			rule = "numeric"
 		}
-		b.fail(path, rule)
+		b.fail(rule)
 	}
+}
+
+// numberTextAt returns the JSON text of the number at ptr, or "" when the
+// input didn't send one there. ptr is "" when decode didn't need it yet.
+func (b *binder) numberTextAt(ptr jsontext.Pointer) string {
+	if len(b.numberText) == 0 {
+		return ""
+	}
+	if ptr == "" {
+		ptr = b.pointer()
+	}
+
+	return b.numberText[ptr]
 }
 
 func stringOf(value any) string {
@@ -467,19 +570,19 @@ func (b *binder) uploaded(value any, path jsontext.Pointer) any {
 // non-nilable value type (such as int64, Address, or [3]int) would hold as its
 // zero value fails as required instead. Pointers, interfaces, slices, and maps
 // hold null as nil.
-func (b *binder) decodeItem(target reflect.Value, item any, path jsontext.Pointer) {
-	if item == nil && len(b.files[path]) == 0 {
+func (b *binder) decodeItem(target reflect.Value, item any) {
+	if item == nil && (len(b.files) == 0 || len(b.files[b.pointer()]) == 0) {
 		if holdsValue(target.Type()) {
 			if !b.preserveDefaults {
 				target.SetZero()
 			}
-			b.fail(path, "required")
+			b.fail("required")
 			return
 		}
 		target.SetZero()
 		return
 	}
-	b.decode(target, item, path)
+	b.decode(target, item)
 }
 
 func holdsValue(t reflect.Type) bool {
@@ -492,86 +595,98 @@ func holdsValue(t reflect.Type) bool {
 }
 
 func isPlainStruct(t reflect.Type) bool {
-	if t.Kind() != reflect.Struct || dot.Sometimes(t) {
-		return false
-	}
-	if t == timeType || t == dateType || t == decimalType {
-		return false
-	}
+	return t.Kind() == reflect.Struct && !dot.Sometimes(t) && !decodesText(t)
+}
 
-	return !reflect.PointerTo(t).Implements(textUnmarshaler)
+// decodesText reports whether a field of type t reads its input as text: a
+// time, a date, a decimal, or another [encoding.TextUnmarshaler].
+func decodesText(t reflect.Type) bool {
+	return reflect.PointerTo(t).Implements(textUnmarshaler)
 }
 
 // decodeStruct decodes fields into the fields of target that input names.
 // The structs it embeds by pointer are made only for input that has fields.
-func (b *binder) decodeStruct(target reflect.Value, fields map[string]any, path jsontext.Pointer) {
+func (b *binder) decodeStruct(target reflect.Value, fields map[string]any) {
 	var cloned map[uintptr]bool
 	if b.preserveDefaults && fields != nil {
 		cloned = map[uintptr]bool{}
 	}
-	for _, named := range dot.Fields(target.Type()) {
-		field, ok := b.fieldAt(target, named.Index, fields != nil, cloned)
-		if !ok {
-			continue
-		}
-		value, present := fields[named.Name]
-		child := path.AppendToken(named.Name)
-		fieldBinder := *b
-		fieldBinder.transform = named.Tag.Get("transform")
-		if dot.Sometimes(field.Type()) {
-			present = present || len(b.files[child]) > 0
-			if present {
-				if b.preserveDefaults && len(b.files[child]) == 0 && isBlankString(value) {
-					continue
-				}
-				presentField := field.FieldByName("Present")
-				if b.preserveDefaults && !presentField.Bool() {
-					field.FieldByName("Value").SetZero()
-				}
-				presentField.SetBool(true)
-				fieldBinder.decodeItem(field.FieldByName("Value"), value, child)
-			} else if !b.preserveDefaults {
-				field.SetZero()
+	prevTransform := b.transform
+	for _, fm := range bindFieldsFor(target.Type()) {
+		var field reflect.Value
+		if len(fm.index) == 1 {
+			field = target.Field(fm.index[0])
+		} else {
+			var ok bool
+			field, ok = fieldAt(target, fm.index, fields != nil, cloned)
+			if !ok {
+				continue
 			}
-			continue
 		}
-		fieldBinder.decode(field, value, child)
+		value, present := fields[fm.name]
+		b.push(fm.name)
+		b.transform = fm.transform
+		if fm.sometimes {
+			b.decodeSometimes(field, value, present)
+		} else {
+			b.decode(field, value)
+		}
+		b.pop()
 	}
+	b.transform = prevTransform
 }
 
-// fieldAt returns the field of target at index, making embedded struct pointers
-// when allocate is true, cloning non-nil embedded struct pointers before
-// mutating them when preserving defaults, or reporting false at a nil one.
-func (b *binder) fieldAt(target reflect.Value, index []int, allocate bool, cloned map[uintptr]bool) (reflect.Value, bool) {
-	for i, at := range index {
-		if i > 0 && target.Kind() == reflect.Pointer {
-			if target.IsNil() {
-				if !allocate {
-					return reflect.Value{}, false
-				}
-				target.Set(reflect.New(target.Type().Elem()))
-				if cloned != nil {
-					cloned[target.Pointer()] = true
-				}
-			} else if allocate && b.preserveDefaults && !cloned[target.Pointer()] {
-				cp := reflect.New(target.Type().Elem())
-				cp.Elem().Set(target.Elem())
-				target.Set(cp)
-				if cloned != nil {
-					cloned[target.Pointer()] = true
-				}
-			}
-			target = target.Elem()
-		}
-		target = target.Field(at)
+func (b *binder) decodeSometimes(field reflect.Value, value any, present bool) {
+	var childFiles []*Upload
+	if len(b.files) > 0 {
+		childFiles = b.files[b.pointer()]
 	}
+	if !present && len(childFiles) == 0 {
+		if !b.preserveDefaults {
+			field.SetZero()
+		}
+		return
+	}
+	if b.preserveDefaults && len(childFiles) == 0 && isBlankString(value) {
+		return
+	}
+	presentField := field.Field(1)
+	if b.preserveDefaults && !presentField.Bool() {
+		field.Field(0).SetZero()
+	}
+	presentField.SetBool(true)
+	b.decodeItem(field.Field(0), value)
+}
 
-	return target, true
+func (b *binder) failMissingArraySlots(keys []string, length int) {
+	used := make(map[string]bool, length)
+	for _, k := range keys {
+		used[k] = true
+	}
+	nextUnused := 0
+	for i := len(keys); i < length; i++ {
+		key := strconv.Itoa(i)
+		if used[key] {
+			for used[strconv.Itoa(nextUnused)] {
+				nextUnused++
+			}
+			key = strconv.Itoa(nextUnused)
+			nextUnused++
+		}
+		used[key] = true
+		b.push(key)
+		b.fail("required")
+		b.pop()
+	}
 }
 
 // fieldAt returns the field of target at index, making the embedded struct
 // pointers on the way when allocate is true, or reporting false at a nil one.
-func fieldAt(target reflect.Value, index []int, allocate bool) (reflect.Value, bool) {
+//
+// With cloned, which QueryInto's defaults pass, an embedded struct pointer is
+// copied before the input changes what it points to, since the caller may
+// share it. cloned records the pointers that are already copies.
+func fieldAt(target reflect.Value, index []int, allocate bool, cloned map[uintptr]bool) (reflect.Value, bool) {
 	for i, at := range index {
 		if i > 0 && target.Kind() == reflect.Pointer {
 			if target.IsNil() {
@@ -579,6 +694,13 @@ func fieldAt(target reflect.Value, index []int, allocate bool) (reflect.Value, b
 					return reflect.Value{}, false
 				}
 				target.Set(reflect.New(target.Type().Elem()))
+			} else if cloned != nil && !cloned[target.Pointer()] {
+				copied := reflect.New(target.Type().Elem())
+				copied.Elem().Set(target.Elem())
+				target.Set(copied)
+			}
+			if cloned != nil {
+				cloned[target.Pointer()] = true
 			}
 			target = target.Elem()
 		}
@@ -597,6 +719,9 @@ func fieldAt(target reflect.Value, index []int, allocate bool) (reflect.Value, b
 // upload, or uploads beneath another upload, as with photos[0] beside
 // photos. Validation sees the uploads there, so the input fits no field.
 func shaped(data map[string]any, files map[jsontext.Pointer][]*Upload) (map[string]any, map[jsontext.Pointer]bool) {
+	if len(files) == 0 {
+		return data, nil
+	}
 	mixed := map[jsontext.Pointer]bool{}
 	var place func(node any, at jsontext.Pointer, steps []string) any
 	place = func(node any, at jsontext.Pointer, steps []string) any {
@@ -619,7 +744,7 @@ func shaped(data map[string]any, files map[jsontext.Pointer][]*Upload) (map[stri
 			current[key] = place(current[key], child, rest)
 			return current
 		case []any:
-			if index, err := strconv.Atoi(key); err == nil && index >= 0 && index < len(current) && strconv.Itoa(index) == key {
+			if index, ok := parseIndex(key); ok && index < len(current) {
 				current[index] = place(current[index], child, rest)
 				return current
 			}
@@ -635,14 +760,20 @@ func shaped(data map[string]any, files map[jsontext.Pointer][]*Upload) (map[stri
 		}
 	}
 
-	if len(files) > 0 {
-		data = dot.Clone(data)
-	}
+	data = dot.Clone(data)
 	for _, key := range slices.Sorted(maps.Keys(files)) {
 		data = place(data, "", slices.Collect(key.Tokens())).(map[string]any)
 	}
 
 	return data, mixed
+}
+
+// parseIndex parses a canonical non-negative base-10 integer index, rejecting
+// leading zeros, signs, and negative numbers.
+func parseIndex(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+
+	return n, err == nil && n >= 0 && strconv.Itoa(n) == s
 }
 
 // list returns value as a list, with the key of each item in the input. A
@@ -658,8 +789,8 @@ func list(value any) (keys []string, items []any, ok bool) {
 	case map[string]any:
 		indexes := map[string]int{}
 		for key := range value {
-			index, err := strconv.Atoi(key)
-			if err != nil || index < 0 || strconv.Itoa(index) != key {
+			index, ok := parseIndex(key)
+			if !ok {
 				return nil, nil, false
 			}
 			keys, indexes[key] = append(keys, key), index

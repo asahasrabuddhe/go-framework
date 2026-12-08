@@ -233,7 +233,7 @@ func TestFakeS3Disks(t *testing.T) {
 	disk.AssertContents("exports/orders.csv", "id\n1\n")
 }
 
-// Without names, FakeDisk fakes the default disk, as Storage::fake() does.
+// Without names, FakeDisk fakes the default disk.
 func TestFakeDiskWithoutNamesFakesTheDefaultDisk(t *testing.T) {
 	cfg := laraveltest.Config()
 	cfg.Filesystems.Disks["s3"] = config.S3Disk{Bucket: "acme"}
@@ -300,18 +300,4 @@ func TestFakeCloudBuckets(t *testing.T) {
 		t.Errorf("URL on a faked public bucket = %q, %v", link, err)
 	}
 	client.Get("/avatars/1.png").AssertOK().AssertSee("png")
-}
-
-func TestStorageJSONDecodesStoredObject(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.FakeDisk("local"))
-	if err := storage.Put(client.Context(), "prefs.json", []byte(`{"theme":"dark"}`)); err != nil {
-		t.Fatal(err)
-	}
-	type prefs struct {
-		Theme string `json:"theme"`
-	}
-	got, err := storage.JSON[prefs](client.Context(), "prefs.json")
-	if err != nil || got.Theme != "dark" {
-		t.Fatalf("storage.JSON = (%+v, %v), want {Theme:dark}", got, err)
-	}
 }

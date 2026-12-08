@@ -29,7 +29,7 @@ func Funcs(ctx context.Context) template.FuncMap {
 
 // EditPost lets only the post's author edit it.
 func EditPost(authorID int64) auth.Ability[Member] {
-	return func(member *Member) error {
+	return func(_ context.Context, member *Member) error {
 		return auth.Allow(member.ID == authorID)
 	}
 }

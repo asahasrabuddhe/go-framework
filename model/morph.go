@@ -59,7 +59,7 @@ func FindMorph[I any](ctx context.Context, name string, key any) (I, error) {
 	}
 
 	found := reflect.New(t)
-	err := db.Table(s.table).Select(s.table+".*").Where(s.table+"."+s.key.Column, "=", key).FirstInto(ctx, found.Interface())
+	err := s.baseQuery.Where(s.table+"."+s.key.Column, "=", key).FirstInto(ctx, found.Interface())
 	if err != nil {
 		return zero, err
 	}
@@ -166,18 +166,20 @@ func (s *schema) hasMorphOn(conn *db.DB, q *db.Query, r *relation, exists bool, 
 	}
 	keys := func(m morphModel) *db.Query {
 		related := schemaFor(m.typ)
-		sub := db.Table(related.table).Select(related.table + "." + related.key.Column)
+		sub := db.Table(related.table)
 		if query != nil {
 			sub, _ = query(sub)
 		}
 
-		return sub
+		return sub.Reselect(related.table + "." + related.key.Column + " as laravel_key").Reorder()
 	}
 
 	if exists {
 		return q.WhereGroup(func(g *db.Query) *db.Query {
 			for i, m := range models {
-				refers := func(g *db.Query) *db.Query { return g.Where(typeColumn, "=", m.name).WhereIn(keyColumn, keys(m)) }
+				refers := func(g *db.Query) *db.Query {
+					return g.Where(typeColumn, "=", m.name).WhereExists(existsSubquery(keyColumn, keys(m)))
+				}
 				if i == 0 {
 					g = g.WhereGroup(refers)
 				} else {
@@ -189,19 +191,11 @@ func (s *schema) hasMorphOn(conn *db.DB, q *db.Query, r *relation, exists bool, 
 		})
 	}
 
-	return q.WhereGroup(func(g *db.Query) *db.Query {
-		return g.WhereNull(typeColumn).
-			OrWhereGroup(func(g *db.Query) *db.Query { return g.WhereNull(keyColumn) }).
-			OrWhereGroup(func(g *db.Query) *db.Query {
-				for _, m := range models {
-					g = g.WhereGroup(func(g *db.Query) *db.Query {
-						return g.Where(typeColumn, "<>", m.name).OrWhereGroup(func(g *db.Query) *db.Query { return g.WhereNotIn(keyColumn, keys(m)) })
-					})
-				}
+	for _, m := range models {
+		q = q.WhereNotExists(existsSubquery(keyColumn, keys(m)).Where(typeColumn, "=", m.name))
+	}
 
-				return g
-			})
-	})
+	return q
 }
 
 // loadMorph loads r, a morph_to relationship, into models with one query
@@ -212,6 +206,7 @@ func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relat
 	known := morphModels(db.From(ctx), r.related, "loading "+s.name+"'s "+r.name)
 	refs := make([]string, len(models))
 	keys := map[string][]any{}
+	seen := make(map[string]struct{}, len(models))
 	for i, m := range models {
 		m.FieldByIndex(r.index).SetZero()
 		name, hasName := keyValue(typ.Value(m))
@@ -223,8 +218,10 @@ func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relat
 		if !slices.ContainsFunc(known, func(m morphModel) bool { return m.name == n }) {
 			return fmt.Errorf("model: a %s's %s is %q, but no model in laravel.Options.Morphs that implements %s has that morph name", s.name, typ.Column, n, r.related)
 		}
-		refs[i] = n + "\x00" + keyString(id)
-		if !slices.ContainsFunc(keys[n], func(k any) bool { return keyString(k) == keyString(id) }) {
+		ref := n + "\x00" + keyString(id)
+		refs[i] = ref
+		if _, dup := seen[ref]; !dup {
+			seen[ref] = struct{}{}
 			keys[n] = append(keys[n], id)
 		}
 	}
@@ -235,7 +232,7 @@ func (s *schema) loadMorph(ctx context.Context, models []reflect.Value, r *relat
 			continue
 		}
 		related := schemaFor(m.typ)
-		q := db.Table(related.table).Select(related.table+".*").WhereIn(related.table+"."+related.key.Column, keys[m.name])
+		q := related.baseQuery.WhereIn(related.table+"."+related.key.Column, keys[m.name])
 		var nested loading
 		if query := g.queryFor(m.typ); query != nil {
 			q, nested = query(q)
