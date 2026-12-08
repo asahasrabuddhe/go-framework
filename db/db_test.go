@@ -1017,53 +1017,66 @@ func TestStatementSavepointsCommitsAfterAHandledFailedStatement(t *testing.T) {
 	}
 }
 
-func TestStatementSavepointsDoNotNest(t *testing.T) {
+func TestSavepointsDoNotNest(t *testing.T) {
 	url := os.Getenv("LARAVEL_TEST_POSTGRES_URL")
 	if url == "" {
 		t.Skip("LARAVEL_TEST_POSTGRES_URL isn't set")
 	}
-	conn, err := db.Open(db.Config{URL: url, StatementSavepoints: true}, drivers...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
-	ctx := conn.Context(t.Context())
-	if err := conn.Schema().DropIfExists(ctx, "dbtest_unnested"); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.Schema().Create(ctx, "dbtest_unnested", func(table *db.Blueprint) {
-		table.Integer("id").Primary()
-	}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Schema().DropIfExists(context.Background(), "dbtest_unnested") })
-
-	err = db.Transaction(ctx, func(ctx context.Context) error {
-		// RefreshDatabase hands the application a copy of its transaction.
-		app := db.From(ctx).AsCommitted().Context(ctx)
-		for i := range 200 {
-			if _, err := db.Table("dbtest_unnested").Count([]context.Context{ctx, app}[i%2]); err != nil {
-				return err
+	for _, savepoints := range []bool{true, false} {
+		t.Run(fmt.Sprintf("StatementSavepoints %v", savepoints), func(t *testing.T) {
+			conn, err := db.Open(db.Config{URL: url, StatementSavepoints: savepoints}, drivers...)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if err := db.Table("dbtest_unnested").Insert(ctx, db.Values{"id": 1}); err != nil {
-			return err
-		}
-		// A write assigns an ID to its subtransaction and to every one
-		// that encloses it. Each holds a lock on its ID until it's
-		// released, and the transaction holds its own until it ends.
-		ids, err := db.SelectOne[int](ctx, "select count(*) from pg_locks where pid = pg_backend_pid() and locktype = 'transactionid'")
-		if err != nil {
-			return err
-		}
-		if ids != 1 {
-			t.Errorf("the transaction holds %d transaction ID locks after 200 reads and a write, want only its own", ids)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+			t.Cleanup(func() { _ = conn.Close() })
+
+			ctx := conn.Context(t.Context())
+			if err := conn.Schema().DropIfExists(ctx, "dbtest_unnested"); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Schema().Create(ctx, "dbtest_unnested", func(table *db.Blueprint) {
+				table.Integer("id").Primary()
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Schema().DropIfExists(context.Background(), "dbtest_unnested") })
+
+			err = db.Transaction(ctx, func(ctx context.Context) error {
+				// RefreshDatabase hands the application a copy of its transaction.
+				app := db.From(ctx).AsCommitted().Context(ctx)
+				for i := range 200 {
+					if _, err := db.Table("dbtest_unnested").Count([]context.Context{ctx, app}[i%2]); err != nil {
+						return err
+					}
+				}
+				declined := errors.New("declined")
+				for range 100 {
+					err := db.Transaction(ctx, func(ctx context.Context) error {
+						if err := db.Table("dbtest_unnested").Insert(ctx, db.Values{"id": 2}); err != nil {
+							return err
+						}
+						return declined
+					})
+					if !errors.Is(err, declined) {
+						return fmt.Errorf("the declined nested transaction returned %v", err)
+					}
+				}
+				if err := db.Table("dbtest_unnested").Insert(ctx, db.Values{"id": 1}); err != nil {
+					return err
+				}
+				ids, err := db.SelectOne[int](ctx, "select count(*) from pg_locks where pid = pg_backend_pid() and locktype = 'transactionid'")
+				if err != nil {
+					return err
+				}
+				if ids != 1 {
+					t.Errorf("the transaction holds %d transaction ID locks after 200 reads, 100 rolled-back nested transactions, and a write, want only its own", ids)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

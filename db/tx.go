@@ -261,8 +261,7 @@ type transaction struct {
 	outside *DB
 	// statements holds the statements that PrepareContext prepares.
 	statements *statements
-	// guarding is set once the savepoint that guard sets is open. Copies
-	// from AsCommitted share it, as they share the savepoint.
+	// guarding is set once guard's savepoint is open.
 	guarding *bool
 }
 
@@ -358,7 +357,11 @@ func (d *DB) Rollback(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		_, err = d.execHeld(rollbackCtx, release, "rollback to savepoint "+d.savepoint())
+		_, err = d.execHeld(rollbackCtx, func() {}, "rollback to savepoint "+d.savepoint())
+		if err == nil {
+			_, err = d.execHeld(rollbackCtx, func() {}, "release savepoint "+d.savepoint())
+		}
+		release()
 		d.end()
 		return err
 	}
@@ -402,9 +405,7 @@ func (d *DB) savepoint() string {
 // the last statement failed: rolling back to the savepoint before it ends the
 // aborted state. The last statement's error may arrive only as its rows are
 // read, which is why the check runs before the next statement rather than
-// after each one. Releasing the last statement's savepoint as the next is
-// set keeps them from nesting, since PostgreSQL stacks savepoints of one
-// name and a write gives each one around it a transaction ID.
+// after each one.
 func (d *DB) guard(ctx context.Context) {
 	if !d.guarded() {
 		return
